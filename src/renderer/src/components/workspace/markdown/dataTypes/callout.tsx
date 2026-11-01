@@ -15,6 +15,7 @@ import {
   Zap
 } from 'lucide-react'
 import type { LucideIcon } from 'lucide-react'
+import { hardenBreaks } from '../ast'
 import { defineDataType } from '../types'
 import type { MdastNode } from '../types'
 import './callout.css'
@@ -120,27 +121,6 @@ const CALLOUT_TITLES: Record<string, string> = {
   example: 'Example',
   quote: 'Quote',
   cite: 'Cite'
-}
-
-/** Recursively turn single newlines in text nodes into hard breaks. */
-function hardenBreaks(node: MdastNode): void {
-  const children = node.children
-  if (!Array.isArray(children)) return
-  const next: MdastNode[] = []
-  for (const child of children) {
-    if (child.type === 'text' && typeof child.value === 'string' && child.value.includes('\n')) {
-      const parts = child.value.split('\n')
-      parts.forEach((part, i) => {
-        if (i > 0) next.push({ type: 'break' })
-        const clean = part.endsWith('\r') ? part.slice(0, -1) : part
-        if (clean !== '') next.push({ type: 'text', value: clean })
-      })
-    } else {
-      hardenBreaks(child)
-      next.push(child)
-    }
-  }
-  node.children = next
 }
 
 /** Detect `> [!type] Title` blockquotes; strip the marker line from the AST. */

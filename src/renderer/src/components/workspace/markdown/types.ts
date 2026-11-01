@@ -22,7 +22,7 @@ export interface MdastNode {
   }
 }
 
-export interface MarkdownDataTypeSpec<P> {
+export interface MarkdownDataTypeSpec<P, S = undefined> {
   /** Unique id, stamped onto claimed nodes as `data-md-dt`. */
   id: string
   /** mdast node type the detector runs on (e.g. `'blockquote'`, `'code'`). */
@@ -36,28 +36,44 @@ export interface MarkdownDataTypeSpec<P> {
    */
   hastTag?: string
   /**
-   * Try to claim the node. Mutate it in place to strip the marker syntax
-   * (e.g. remove the `[!info]` line) and return a JSON-serializable payload,
-   * or `null` to pass. The payload is handed back to `render`.
+   * Create per-render state (e.g. a question-numbering counter). Called once
+   * per file render; the instance is handed to every `claim` call.
    */
-  claim: (node: MdastNode) => P | null
+  createState?: () => S
+  /**
+   * Try to claim the node. Mutate it (and, if needed, its siblings via
+   * `parent`) in place to strip the marker syntax and return a
+   * JSON-serializable payload, or `null` to pass. The payload is handed back
+   * to `render`.
+   */
+  claim: (node: MdastNode, parent: MdastNode | null | undefined, state: S) => P | null
   /** Render the claimed node: payload from `claim` + remaining children. */
   render: (payload: P, children: ReactNode) => ReactNode
 }
 
 /**
  * Type-erased data type as stored in the registry. `render` takes `never` so
- * heterogeneous payloads stay sound: only `defineDataType` erases the type.
+ * heterogeneous payloads stay sound; `defineDataType` does the erasure.
  */
 export type AnyMarkdownDataType = {
   id: string
   nodeType: string
   hastTag?: string
-  claim: (node: MdastNode) => unknown
+  createState?: () => unknown
+  claim: (node: MdastNode, parent?: MdastNode | null, state?: unknown) => unknown
   render: (payload: never, children: ReactNode) => ReactNode
 }
 
-/** Define a data type with full payload type safety inside the module. */
-export function defineDataType<P>(spec: MarkdownDataTypeSpec<P>): AnyMarkdownDataType {
-  return spec
+/** Define a data type with full payload/state type safety inside the module. */
+export function defineDataType<P, S = undefined>(
+  spec: MarkdownDataTypeSpec<P, S>
+): AnyMarkdownDataType {
+  return {
+    id: spec.id,
+    nodeType: spec.nodeType,
+    hastTag: spec.hastTag,
+    createState: spec.createState,
+    claim: (node, parent, state) => spec.claim(node, parent, state as S),
+    render: spec.render
+  }
 }

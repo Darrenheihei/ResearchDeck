@@ -77,6 +77,29 @@ export function registerIpcHandlers(): void {
     })
   )
 
+  // Overwrite a file inside a registered vault (e.g. Q&A checkbox toggles).
+  ipcMain.handle('vault:writeFile', (_event, payload) =>
+    wrap(async () => {
+      const record = asRecord(payload)
+      const id = asString(record, 'id')
+      const relPath = asString(record, 'relPath')
+      const data = record.data
+      if (!isValidRelPath(relPath))
+        throw new VaultOpError('INVALID_INPUT', 'Invalid vault file path.')
+      if (!(data instanceof Uint8Array))
+        throw new VaultOpError('INVALID_INPUT', 'Missing or invalid "data" in request.')
+      const registry = await readRegistry()
+      const vault = registry.vaults.find((v) => v.id === id)
+      if (!vault) throw new VaultOpError('NOT_REGISTERED', 'Vault not found.')
+      const root = resolve(vault.path)
+      const absPath = resolve(root, relPath)
+      if (!absPath.startsWith(root + sep))
+        throw new VaultOpError('INVALID_INPUT', 'Path escapes the vault root.')
+      await fsp.writeFile(absPath, data)
+      return null
+    })
+  )
+
   ipcMain.handle('app:setTheme', (_event, payload) =>
     wrap(async () => {
       const theme = asRecord(payload).theme

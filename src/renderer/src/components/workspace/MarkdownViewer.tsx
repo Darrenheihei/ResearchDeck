@@ -1,7 +1,8 @@
-import { useEffect, useState } from 'react'
+import { useCallback, useEffect, useState } from 'react'
 import Markdown from 'react-markdown'
 import remarkGfm from 'remark-gfm'
 import { markdownComponents, remarkDataTypes } from './markdown/registry'
+import { setMarkdownHost } from './markdown/host'
 
 interface MarkdownViewerProps {
   vaultId: string
@@ -19,10 +20,19 @@ interface LoadState {
  * renders GitHub-flavored Markdown in a centered reading column.
  *
  * Custom syntax (“data types”, e.g. Obsidian callouts) is pluggable — see
- * `markdown/dataTypes/` and `markdown/registry.tsx`.
+ * `markdown/dataTypes/` and `markdown/registry.tsx`. Data types may write
+ * back to the file (e.g. the Q&A checkbox): this viewer registers a host
+ * context (`markdown/host.ts`) and refreshes when they ask for it.
  */
 export function MarkdownViewer({ vaultId, relPath }: MarkdownViewerProps): React.JSX.Element {
   const [state, setState] = useState<LoadState | null>(null)
+  const [version, setVersion] = useState(0)
+  const reload = useCallback((): void => setVersion((v) => v + 1), [])
+
+  useEffect(() => {
+    setMarkdownHost({ vaultId, relPath, reload })
+    return () => setMarkdownHost(null)
+  }, [vaultId, relPath, reload])
 
   useEffect(() => {
     let cancelled = false
@@ -45,7 +55,7 @@ export function MarkdownViewer({ vaultId, relPath }: MarkdownViewerProps): React
     return () => {
       cancelled = true
     }
-  }, [vaultId, relPath])
+  }, [vaultId, relPath, version])
 
   // Only show state that belongs to the file currently open — switching
   // files goes back to the loading state until the new content arrives.

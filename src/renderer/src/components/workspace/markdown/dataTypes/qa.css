@@ -1,0 +1,187 @@
+/* Q&A cards — a registered Markdown "data type".
+   Same legend-chip language as callouts; accent-toned, with an automatic
+   question number and an optional answer section. */
+.qa {
+  --qa-color: var(--accent);
+  --qa-border-color: color-mix(in srgb, var(--qa-color) 45%, transparent);
+
+  position: relative;
+  margin: 1.25em 0;
+  padding: 18px 16px 12px;
+  border: 1px solid var(--qa-border-color);
+  border-radius: 10px;
+  background-color: color-mix(in srgb, var(--qa-color) 6%, transparent);
+}
+
+.qa-title {
+  position: absolute;
+  top: 0;
+  left: 14px;
+  transform: translateY(-50%);
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding: 2px 10px;
+  border: 1px solid var(--qa-border-color);
+  border-radius: 9999px;
+  background-color: var(--color-surface);
+  font-size: 0.8em;
+  font-weight: 600;
+  line-height: 1.4;
+  white-space: nowrap;
+}
+
+.qa-number {
+  color: var(--qa-color);
+}
+
+.qa-status {
+  display: inline-flex;
+  align-items: center;
+  padding: 0;
+  border: none;
+  background: none;
+  cursor: pointer;
+}
+
+.qa-status:hover {
+  opacity: 0.65;
+}
+
+.qa-status.pending {
+  opacity: 0.35;
+  pointer-events: none;
+}
+
+.qa-answered .qa-status-icon {
+  color: var(--ok);
+}
+
+.qa-open .qa-status-icon {
+  color: var(--ink-soft);
+  opacity: 0.55;
+}
+
+.qa-status-icon {
+  height: 14px;
+  width: 14px;
+}
+
+.qa-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.qa-question {
+  white-space: pre-line;
+}
+
+.qa-toggle {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  height: 22px;
+  width: 22px;
+  padding: 0;
+  border: 1px solid var(--qa-border-color);
+  border-radius: 6px;
+  background-color: var(--color-surface);
+  color: var(--ink-soft);
+  cursor: pointer;
+}
+
+.qa-toggle:hover {
+  color: var(--qa-color);
+}
+
+.qa-toggle-icon {
+  height: 14px;
+  width: 14px;
+  transition: transform 0.15s ease;
+}
+
+.qa-toggle-icon.open {
+  transform: rotate(180deg);
+}
+
+.qa-delete {
+  display: none;
+  align-items: center;
+  justify-content: center;
+  padding: 1px;
+  border: none;
+  border-radius: 4px;
+  background: none;
+  color: inherit;
+  cursor: pointer;
+}
+
+/* Appear while hovering anywhere on the Q&A card — hidden = no space. */
+.qa:hover .qa-delete {
+  display: inline-flex;
+}
+
+.qa-delete:hover {
+  color: var(--danger);
+}
+
+.qa-delete.pending {
+  opacity: 0.35;
+  pointer-events: none;
+}
+
+.qa-delete-icon {
+  height: 12px;
+  width: 12px;
+}
+
+.qa-answer {
+  /* Collapsible answer: the grid row animates 0fr -> 1fr on expand.
+     Collapsed = `display: none`, so the container takes no space at all;
+     `allow-discrete` + `@starting-style` keep the animation working. */
+  display: none;
+  grid-template-rows: 0fr;
+  visibility: hidden;
+  transition:
+    grid-template-rows 0.2s ease,
+    visibility 0.2s,
+    display 0.2s allow-discrete;
+}
+
+.qa-answer.open {
+  display: grid;
+  grid-template-rows: 1fr;
+  visibility: visible;
+
+  @starting-style {
+    grid-template-rows: 0fr;
+    visibility: hidden;
+  }
+}
+
+.qa-answer-inner {
+  overflow: hidden;
+  min-height: 0;
+  padding: 8px 12px;
+  border-radius: 8px;
+  /* Slightly deeper tint than the card background sets the answer apart. */
+  background-color: color-mix(in srgb, var(--qa-color) 12%, transparent);
+}
+
+.qa-answer-inner > :first-child {
+  margin-top: 0.25em;
+}
+
+.qa-answer-inner > :last-child {
+  margin-bottom: 0.25em;
+}
+
+.qa-answer-none {
+  background-color: transparent;
+  color: var(--ink-soft);
+  font-style: italic;
+  font-weight: 400;
+}

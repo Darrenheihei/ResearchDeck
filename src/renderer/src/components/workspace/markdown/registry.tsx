@@ -29,14 +29,18 @@ for (const dataType of DATA_TYPES) {
 /**
  * remark plugin: runs every registered data-type detector over the AST.
  * The first detector to claim a node wins; the node gets a `data-md-dt` id
- * plus its JSON payload in `data-md-dt-payload`, and (optionally) a replaced
- * tag via `hastTag`. Unclaimed nodes render normally.
+ * plus its JSON payload in `data-md-dt-payload`, and its tag pinned to the
+ * module's mount tag. Unclaimed nodes render normally.
  */
 export const remarkDataTypes = (): ((tree: MdastNode) => void) => {
+  // Fresh state per file render (e.g. question-numbering counters).
+  const states = new Map<AnyMarkdownDataType, unknown>(
+    DATA_TYPES.map((dataType) => [dataType, dataType.createState?.()])
+  )
   return (tree) => {
-    const walk = (node: MdastNode): void => {
+    const walk = (node: MdastNode, parent: MdastNode | null): void => {
       for (const dataType of byNodeType.get(node.type) ?? []) {
-        const payload = dataType.claim(node)
+        const payload = dataType.claim(node, parent, states.get(dataType))
         if (payload !== null) {
           // Always pin the tag to the mount tag so the node is guaranteed to
           // hit its dispatcher, whatever the default tag of the node type is.
@@ -50,9 +54,11 @@ export const remarkDataTypes = (): ((tree: MdastNode) => void) => {
           break
         }
       }
-      for (const child of node.children ?? []) walk(child)
+      // Iterate a copy: claims may splice siblings (e.g. Q&A consuming its
+      // `[!ans]` blockquote) out of node.children.
+      for (const child of [...(node.children ?? [])]) walk(child, node)
     }
-    walk(tree)
+    walk(tree, null)
   }
 }
 
