@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import type { SessionTab } from '@shared/types'
-import { baseName, isPdfFile } from '../../lib/ui'
-import { PdfIcon, XIcon } from '../icons'
+import { baseName, isMarkdownFile, isPdfFile } from '../../lib/ui'
+import { MarkdownIcon, PdfIcon, XIcon } from '../icons'
 
 interface TabBarProps {
   tabs: SessionTab[]
@@ -192,6 +192,9 @@ export function TabBar({
             }`}
           >
             {isPdfFile(tab.relPath) && <PdfIcon className="h-3.5 w-3.5 shrink-0 text-danger" />}
+            {isMarkdownFile(tab.relPath) && (
+              <MarkdownIcon className="h-3.5 w-3.5 shrink-0 text-accent" />
+            )}
             <span className={`truncate ${tab.pinned ? '' : 'italic'}`}>
               {baseName(tab.relPath)}
             </span>

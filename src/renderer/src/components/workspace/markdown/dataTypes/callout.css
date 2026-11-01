@@ -1,0 +1,58 @@
+/* Obsidian-style callouts — the first registered Markdown "data type".
+   Softly tinted box with a translucent same-hue border; the title renders
+   as a chip sitting on the top border, offset from the left corner
+   (fieldset-legend style). */
+.callout {
+  --callout-color: #086ddd;
+  --callout-border-color: color-mix(in srgb, var(--callout-color) 45%, transparent);
+
+  position: relative;
+  margin: 1.25em 0;
+  padding: 18px 16px 12px;
+  border: 1px solid var(--callout-border-color);
+  border-radius: 10px;
+  background-color: color-mix(in srgb, var(--callout-color) 12%, transparent);
+}
+
+.callout-title {
+  position: absolute;
+  top: 0;
+  left: 14px;
+  transform: translateY(-50%);
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 2px 10px;
+  border: 1px solid var(--callout-border-color);
+  border-radius: 9999px;
+  /* Page background: the chip blends into the pane, outlined by the same
+     soft border color; only the label carries the callout color. */
+  background-color: var(--color-surface);
+  color: var(--callout-color);
+  font-size: 0.8em;
+  font-weight: 600;
+  line-height: 1.4;
+  white-space: nowrap;
+}
+
+.callout-title.foldable {
+  cursor: pointer;
+  user-select: none;
+}
+
+.callout-icon {
+  height: 14px;
+  width: 14px;
+}
+
+.callout-content {
+  margin-top: 2px;
+}
+
+.callout-content > :first-child {
+  margin-top: 0.25em;
+}
+
+.callout-content > :last-child {
+  margin-bottom: 0.25em;
+}
