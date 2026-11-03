@@ -47,6 +47,10 @@ export interface VaultTree {
 /** Dedicated per-vault folder where research paper PDFs live. */
 export const RESEARCH_PAPERS_DIR = 'Research Papers'
 
+/** Result of resolving a `PDF` frontmatter reference. */
+export type PdfRefResolution =
+  { kind: 'vault'; relPath: string } | { kind: 'external'; absPath: string } | { kind: 'missing' }
+
 export type VaultErrorCode =
   | 'NOT_FOUND'
   | 'NOT_A_DIRECTORY'
@@ -83,6 +87,7 @@ export interface ResearchDeckApi {
     getSettings(): Promise<Result<AppSettings>>
     setTheme(payload: { theme: Theme }): Promise<Result<AppSettings>>
     getDefaultVaultParent(): Promise<Result<string>>
+    openExternal(payload: { url: string }): Promise<Result<null>>
   }
   dialog: {
     pickDirectory(): Promise<string | null>
@@ -100,5 +105,7 @@ export interface ResearchDeckApi {
     readTree(payload: { id: string }): Promise<Result<VaultTree>>
     readFile(payload: { id: string; relPath: string }): Promise<Result<Uint8Array>>
     writeFile(payload: { id: string; relPath: string; data: Uint8Array }): Promise<Result<null>>
+    resolvePdfRef(payload: { id: string; ref: string }): Promise<Result<PdfRefResolution>>
+    revealPath(payload: { absPath: string }): Promise<Result<null>>
   }
 }

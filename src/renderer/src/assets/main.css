@@ -111,6 +111,7 @@ body {
     -webkit-user-select: text;
     user-select: text;
   }
+
   --min-font-size: 1;
   --text-scale-factor: calc(var(--total-scale-factor) * var(--min-font-size));
   --min-font-size-inv: calc(1 / var(--min-font-size));
@@ -242,13 +243,11 @@ body {
   font-weight: 600;
   line-height: 1.3;
   margin-top: 1.75em;
-  margin-bottom: 0.75em;
+  margin-bottom: 0.4em;
 }
 
 .md-body h1 {
   font-size: 1.75em;
-  border-bottom: 1px solid var(--line);
-  padding-bottom: 0.3em;
 }
 
 .md-body h2 {
@@ -353,9 +352,592 @@ body {
 .md-body hr {
   border: none;
   border-top: 1px solid var(--line);
-  margin: 2em 0;
+  margin: 0.5em 0 1em 0;
 }
 
 .md-body img {
   max-width: 100%;
+}
+/* Frontmatter properties panel (Obsidian/Notion style) */
+.md-properties {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin: 0 0 1.5em;
+  padding: 12px 14px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background-color: var(--surface-raised);
+}
+
+.md-property {
+  display: flex;
+  align-items: baseline;
+  gap: 12px;
+  font-size: 0.85em;
+  cursor: text;
+}
+
+/* Rating rows: center the star widget vertically (a baseline-aligned
+   inline-flex widget sits a few pixels higher than text rows). */
+.md-property-rating {
+  align-items: center;
+}
+
+/* The star glyphs switch font-size between ☆ and ⭐, which would shift a
+   baseline-aligned row — center the stars instead. */
+.md-property-rating .md-property-values {
+  align-items: center;
+}
+
+.md-property-key {
+  flex-shrink: 0;
+  width: 110px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--ink-soft);
+  font-weight: 500;
+}
+
+.md-property-values {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 6px;
+  flex: 1;
+  min-width: 0;
+}
+
+.md-property-input {
+  flex: 1;
+  min-width: 0;
+  padding: 1px 4px;
+  border: none;
+  border-bottom: 1px solid transparent;
+  border-radius: 3px;
+  background: none;
+  color: var(--ink);
+  font: inherit;
+}
+
+textarea.md-property-input {
+  resize: none;
+  overflow: hidden;
+  white-space: pre-wrap;
+  word-break: break-word;
+  min-height: 1.4em;
+  line-height: 1.4;
+}
+
+.md-property-input:hover {
+  border-bottom-color: var(--line);
+}
+
+.md-property-input:focus {
+  outline: none;
+  border-bottom-color: var(--accent);
+}
+
+.md-property-input.pending {
+  opacity: 0.5;
+  pointer-events: none;
+}
+
+.md-property-value {
+  color: var(--ink);
+}
+
+.md-property-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 1px 8px;
+  border-radius: 9999px;
+  background-color: var(--accent-soft);
+  color: var(--accent);
+  font-weight: 500;
+}
+
+/* Multi-value chips (`aliases`, `Categories`): hover reveals a delete cross. */
+.md-property-chip-clear {
+  display: none;
+  align-items: center;
+  justify-content: center;
+  width: 14px;
+  height: 14px;
+  margin-right: -4px;
+  padding: 0;
+  border: none;
+  border-radius: 9999px;
+  background: none;
+  color: inherit;
+  cursor: pointer;
+}
+
+.md-property-chip:hover .md-property-chip-clear {
+  display: inline-flex;
+}
+
+.md-property-chip-clear:hover {
+  color: var(--danger);
+}
+
+.md-property-chip-clear-icon {
+  height: 10px;
+  width: 10px;
+}
+
+/* Ghost chip that opens the add-value input. */
+.md-property-add {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 10px;
+  border: 1px dashed var(--line);
+  border-radius: 9999px;
+  background: none;
+  color: var(--ink-soft);
+  font: inherit;
+  font-size: 0.9em;
+  cursor: pointer;
+}
+
+.md-property-add:hover {
+  color: var(--accent);
+  border-color: var(--accent);
+  background-color: var(--accent-soft);
+}
+
+/* In-place chip editing: the chip itself becomes the input, keeping its
+   position and pill shape; add mode reuses the ghost chip's dashed pill. */
+.md-property-chip-input,
+.md-property-add-input {
+  min-width: 0;
+  border: none;
+  border-radius: 9999px;
+  background: none;
+  color: var(--accent);
+  font: inherit;
+  font-weight: 500;
+  outline: none;
+}
+
+.md-property-chip-input {
+  padding: 1px 8px;
+  background-color: var(--accent-soft);
+}
+
+.md-property-add-input {
+  padding: 1px 10px;
+  border: 1px dashed var(--line);
+  color: var(--ink-soft);
+  font-size: 0.9em;
+}
+
+.md-property-add-input:focus {
+  border-color: var(--accent);
+  color: var(--ink);
+}
+
+.md-property-chip-input.pending,
+.md-property-add-input.pending {
+  opacity: 0.5;
+  pointer-events: none;
+}
+
+.md-property-empty {
+  color: var(--ink-soft);
+}
+
+/* Drop-target highlight while dragging a vault file over the PDF field. */
+.md-property.dragover {
+  outline: 1px dashed var(--accent);
+  outline-offset: -1px;
+  background-color: var(--accent-soft);
+}
+
+/* 5-star rating widget (`Familiarity`, `Rating` fields) */
+.md-rating {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+}
+
+.md-rating.pending {
+  opacity: 0.5;
+  pointer-events: none;
+}
+
+.md-rating-star {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 20px;
+  height: 20px;
+  padding: 0;
+  border: none;
+  background: none;
+  cursor: pointer;
+  font-size: 20px;
+  line-height: 1;
+}
+
+.md-rating-star.empty {
+  color: var(--ink-soft);
+  opacity: 0.5;
+}
+
+/* The ⭐ emoji renders larger than the ☆ text glyph — compensate. */
+.md-rating-star.filled,
+.md-rating-star.ghost {
+  font-size: 13px;
+}
+
+.md-rating-star.ghost {
+  opacity: 0.4;
+}
+
+.md-property-clear {
+  display: none;
+  align-items: center;
+  justify-content: center;
+  height: 18px;
+  width: 18px;
+  padding: 0;
+  border: none;
+  border-radius: 4px;
+  background: none;
+  color: var(--ink-soft);
+  cursor: pointer;
+}
+
+/* The clear (X) button appears next to the rating on row hover. */
+.md-property:hover .md-property-clear {
+  display: inline-flex;
+}
+
+.md-property-clear:hover {
+  color: var(--danger);
+}
+
+.md-property-clear-icon {
+  height: 12px;
+  width: 12px;
+}
+
+/* Calendar popup for date properties (Obsidian-style header: month dropdown
+   plus a directly typeable year field). */
+.md-date-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 59;
+}
+
+/* The inline dd/mm/yyyy field stays above the popup's close backdrop, so
+   the previous date remains visible and the field stays editable while the
+   calendar is open. */
+.md-property-date-input {
+  position: relative;
+  z-index: 61;
+}
+
+.md-date-picker {
+  position: fixed;
+  z-index: 60;
+  width: 264px;
+  padding: 8px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--surface);
+  box-shadow: 0 8px 24px rgb(0 0 0 / 25%);
+  user-select: none;
+}
+
+.md-date-header {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  margin-bottom: 6px;
+}
+
+.md-date-nav {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 20px;
+  height: 22px;
+  padding: 0;
+  border: none;
+  border-radius: 4px;
+  background: none;
+  color: var(--ink-soft);
+  cursor: pointer;
+}
+
+.md-date-nav:hover {
+  color: var(--accent);
+  background-color: var(--accent-soft);
+}
+
+.md-date-nav-icon {
+  height: 13px;
+  width: 13px;
+}
+
+.md-date-month {
+  flex: 1;
+  min-width: 0;
+  padding: 2px 4px;
+  border: none;
+  border-radius: 4px;
+  background: none;
+  color: var(--ink);
+  font: inherit;
+  font-weight: 500;
+  cursor: pointer;
+}
+
+.md-date-month:hover {
+  background-color: var(--accent-soft);
+}
+
+.md-date-year {
+  width: 56px;
+  padding: 2px 4px;
+  border: none;
+  border-radius: 4px;
+  background: none;
+  color: var(--ink);
+  font: inherit;
+  font-weight: 500;
+  text-align: center;
+}
+
+.md-date-year:hover,
+.md-date-year:focus {
+  background-color: var(--accent-soft);
+  outline: none;
+}
+
+/* Hide the number-input spinners — the header arrows and typing suffice. */
+.md-date-year::-webkit-outer-spin-button,
+.md-date-year::-webkit-inner-spin-button {
+  -webkit-appearance: none;
+  margin: 0;
+}
+
+.md-date-grid {
+  display: grid;
+  grid-template-columns: repeat(7, 1fr);
+  gap: 2px;
+}
+
+.md-date-weekday {
+  padding: 4px 0;
+  color: var(--ink-soft);
+  font-size: 10px;
+  font-weight: 500;
+  text-align: center;
+}
+
+.md-date-cell {
+  height: 28px;
+  padding: 0;
+  border: none;
+  border-radius: 6px;
+  background: none;
+  color: var(--ink);
+  font: inherit;
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.md-date-cell:hover {
+  background-color: var(--accent-soft);
+}
+
+.md-date-cell-outside {
+  color: var(--ink-soft);
+  opacity: 0.55;
+}
+
+.md-date-cell-today {
+  box-shadow: inset 0 0 0 1px var(--line);
+}
+
+.md-date-cell-selected,
+.md-date-cell-selected:hover {
+  background-color: var(--accent);
+  color: var(--surface);
+  font-weight: 600;
+}
+
+.md-date-footer {
+  display: flex;
+  justify-content: center;
+  margin-top: 6px;
+  padding-top: 6px;
+  border-top: 1px solid var(--line);
+}
+
+.md-date-today {
+  padding: 3px 14px;
+  border: none;
+  border-radius: 6px;
+  background: none;
+  color: var(--accent);
+  font: inherit;
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+}
+
+.md-date-today:hover {
+  background-color: var(--accent-soft);
+}
+
+/* Cmd-hover preview popover for vault PDF references. */
+.md-pdf-preview {
+  position: fixed;
+  z-index: 60;
+  display: flex;
+  flex-direction: column;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  overflow: hidden;
+  background: var(--surface);
+  box-shadow: 0 8px 24px rgb(0 0 0 / 25%);
+}
+
+.md-pdf-preview-bar {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  flex-shrink: 0;
+  padding: 4px 8px;
+  border-bottom: 1px solid var(--line);
+  background-color: var(--surface-raised);
+}
+
+.md-pdf-preview-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  height: 20px;
+  width: 20px;
+  padding: 0;
+  border: none;
+  border-radius: 4px;
+  background: none;
+  color: var(--ink-soft);
+  cursor: pointer;
+}
+
+.md-pdf-preview-btn:hover {
+  color: var(--accent);
+  background-color: var(--accent-soft);
+}
+
+.md-pdf-preview-btn-icon {
+  height: 12px;
+  width: 12px;
+}
+
+.md-pdf-preview-zoom {
+  min-width: 36px;
+  text-align: center;
+  color: var(--ink);
+  font-size: 11px;
+}
+
+.md-pdf-preview-pages {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 8px;
+  background-color: var(--surface-raised);
+}
+
+/* Notice shown when the hovered PDF lives outside the vault. */
+.md-pdf-preview-note {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+  padding: 16px;
+  color: var(--ink-soft);
+  font-size: 12px;
+  text-align: center;
+}
+
+.md-pdf-preview-note-icon {
+  height: 28px;
+  width: 28px;
+  opacity: 0.7;
+}
+
+.md-pdf-preview-note p {
+  margin: 0;
+  max-width: 320px;
+  line-height: 1.5;
+}
+
+.md-pdf-preview-note-link {
+  padding: 4px 12px;
+  border: none;
+  border-radius: 6px;
+  background: none;
+  color: var(--accent);
+  font: inherit;
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+}
+
+.md-pdf-preview-note-link:hover {
+  background-color: var(--accent-soft);
+}
+
+.md-pdf-preview-page {
+  display: block;
+  margin: 0 auto 8px;
+  box-shadow: 0 1px 4px rgb(0 0 0 / 15%);
+}
+
+.md-property-link {
+  color: var(--accent);
+  text-decoration: none;
+  word-break: break-all;
+}
+
+.md-property-link:hover {
+  text-decoration: underline;
+}
+
+/* Path-style PDF references render as buttons styled like links. */
+button.md-property-link {
+  border: none;
+  background: none;
+  padding: 0;
+  cursor: pointer;
+  font: inherit;
+  text-align: left;
+}
+
+.md-property-value.md-property-editable {
+  display: inline-flex;
+  flex: 1;
+  min-width: 0;
+  padding: 0;
+  border: none;
+  background: none;
+  color: var(--ink);
+  font: inherit;
+  text-align: left;
+  cursor: text;
+  white-space: pre-wrap;
+  word-break: break-word;
 }
