@@ -1,17 +1,16 @@
 import { FileWarning, Minus, Plus, X } from 'lucide-react'
 import { useCallback, useEffect, useRef, useState } from 'react'
-import Markdown from 'react-markdown'
-import remarkGfm from 'remark-gfm'
 import * as pdfjsLib from 'pdfjs-dist'
 import type { PDFDocumentLoadingTask, PDFDocumentProxy } from 'pdfjs-dist'
 import workerUrl from 'pdfjs-dist/build/pdf.worker.min.mjs?url'
-import { markdownComponents, remarkDataTypes } from './markdown/registry'
+import { useCreateBlockNote } from '@blocknote/react'
+import { BlockNoteView } from '@blocknote/mantine'
+import '@blocknote/mantine/style.css'
 import { setMarkdownHost } from './markdown/host'
 import { useVault } from '../../state/VaultContext'
 import { parseFrontmatter } from './markdown/frontmatter'
 import type { FrontmatterData, FrontmatterValue } from './markdown/frontmatter'
 import { DatePicker } from './markdown/DatePicker'
-import type { MdastNode } from './markdown/types'
 import type { PdfRefResolution } from '@shared/types'
 
 pdfjsLib.GlobalWorkerOptions.workerSrc = workerUrl
@@ -167,6 +166,123 @@ async function normalizeListSyntax(
     return null
   }
   return out
+}
+
+/**
+ * Replace the note body (everything after the frontmatter block) while
+ * keeping the frontmatter lines untouched. Files without frontmatter are
+ * rewritten as body-only.
+ */
+async function updateBody(vaultId: string, relPath: string, newBody: string): Promise<boolean> {
+  const res = await window.api.vault.readFile({ id: vaultId, relPath })
+  if (!res.ok) return false
+  const lines = new TextDecoder('utf-8').decode(res.data).split('\n')
+  let front: string[] = []
+  if (lines[0]?.trim() === '---') {
+    let close = -1
+    for (let i = 1; i < lines.length; i++) {
+      if (lines[i].trim() === '---') {
+        close = i
+        break
+      }
+    }
+    if (close === -1) return false
+    front = lines.slice(0, close + 1)
+  }
+  const out = [...front, ...newBody.split('\n')].join('\n')
+  const write = await window.api.vault.writeFile({
+    id: vaultId,
+    relPath,
+    data: new TextEncoder().encode(out)
+  })
+  return write.ok
+}
+
+/**
+ * Notion-style always-live editor for the whole note body: a single
+ * BlockNote (ProseMirror/TipTap) block-based WYSIWYG surface — the rendered
+ * content and the editable content are the same thing, so there is no edit
+ * mode at all. Blocks support drag handles, the "/" insert menu and
+ * placeholders natively. Changes auto-save (debounced) as markdown into the
+ * file; the frontmatter block is never touched.
+ */
+function BodyEditor({
+  vaultId,
+  relPath,
+  initial
+}: {
+  vaultId: string
+  relPath: string
+  initial: string
+}): React.JSX.Element {
+  // Freeze the initial markdown at mount so parent re-renders (e.g. after a
+  // property commit) never reset the editor mid-typing.
+  const [initialOnce] = useState(initial)
+  const editor = useCreateBlockNote({}, [initialOnce, relPath])
+  const saveTimerRef = useRef<number | null>(null)
+  const dirtyRef = useRef(false)
+
+  const saveNow = async (): Promise<void> => {
+    if (!dirtyRef.current) return
+    dirtyRef.current = false
+    try {
+      const markdown = editor.blocksToMarkdownLossy(editor.document)
+      const ok = await updateBody(vaultId, relPath, `${markdown}\n`)
+      if (!ok) console.error('[viewer] Failed to save the note body.')
+    } catch (err) {
+      console.error('[viewer] Failed to save the note body:', err)
+      dirtyRef.current = true
+    }
+  }
+
+  const scheduleSave = (): void => {
+    dirtyRef.current = true
+    if (saveTimerRef.current !== null) window.clearTimeout(saveTimerRef.current)
+    saveTimerRef.current = window.setTimeout(() => {
+      saveTimerRef.current = null
+      void saveNow()
+    }, 600)
+  }
+
+  // Load the markdown body into blocks once the editor exists.
+  useEffect(() => {
+    if (editor === undefined) return
+    try {
+      const blocks = editor.tryParseMarkdownToBlocks(initialOnce)
+      if (blocks.length === 0) return
+      editor.replaceBlocks(editor.document, blocks)
+    } catch (err) {
+      console.error('[viewer] Failed to load the note body:', err)
+    }
+  }, [editor, initialOnce])
+
+  // Flush pending changes when the component unmounts (file switch).
+  useEffect(
+    () => () => {
+      if (saveTimerRef.current !== null) {
+        window.clearTimeout(saveTimerRef.current)
+        saveTimerRef.current = null
+      }
+      if (!dirtyRef.current) return
+      const markdown = editor.blocksToMarkdownLossy(editor.document)
+      void updateBody(vaultId, relPath, `${markdown}\n`)
+    },
+    [editor, vaultId, relPath]
+  )
+
+  const theme = document.documentElement.classList.contains('dark') ? 'dark' : 'light'
+
+  return (
+    <div className="md-wysiwyg-body">
+      <BlockNoteView
+        editor={editor}
+        theme={theme}
+        onChange={() => {
+          scheduleSave()
+        }}
+      />
+    </div>
+  )
 }
 
 function isPdfKey(key: string): boolean {
@@ -471,13 +587,12 @@ function RatingStars({
     >
       {[1, 2, 3, 4, 5].map((n) => {
         // Hover preview: kept stars stay solid (⭐); stars the hover would
-        // ADD (increase) or REMOVE (decrease) render as semi-transparent
-        // ghosts (⭐ at reduced opacity); empty = ☆.
+        // ADD or REMOVE render as semi-transparent ghosts; empty = the same
+        // ⭐ glyph, desaturated — so both are always the same size.
         const kept = hover === 0 ? value : Math.min(hover, value)
         const max = hover === 0 ? value : Math.max(hover, value)
         const solid = n <= kept
         const ghost = hover > 0 && n > kept && n <= max
-        const star = ghost || solid ? '⭐' : '☆'
         const starClass = ghost
           ? 'md-rating-star ghost'
           : solid
@@ -490,10 +605,11 @@ function RatingStars({
             className={starClass}
             title={String(n)}
             aria-label={`Rate ${n} out of 5`}
+            aria-pressed={solid}
             onMouseEnter={(): void => setHover(n)}
             onClick={(): void => onRate(n)}
           >
-            {star}
+            ⭐
           </button>
         )
       })}
@@ -1181,26 +1297,11 @@ function Properties({
   )
 }
 
-/** Collapse adjacent thematic breaks (`---` separators) into a single one. */
-function remarkSingleHr(): (tree: MdastNode) => void {
-  return (tree) => {
-    const walk = (node: MdastNode): void => {
-      for (const child of [...(node.children ?? [])]) walk(child)
-      const children = node.children
-      if (!Array.isArray(children)) return
-      for (let i = children.length - 1; i > 0; i--) {
-        if (children[i].type === 'thematicBreak' && children[i - 1].type === 'thematicBreak') {
-          children.splice(i, 1)
-        }
-      }
-    }
-    walk(tree)
-  }
-}
-
 /**
- * Read-only Markdown viewer: loads the file bytes over IPC, decodes UTF-8 and
- * renders GitHub-flavored Markdown in a centered reading column.
+ * Markdown viewer: renders GitHub-flavored Markdown in a centered reading
+ * column with an editable properties panel and an always-live WYSIWYG
+ * body editor (Obsidian/Notion style): clicking the body starts editing
+ * the rendered content directly, auto-saving as you type.
  *
  * Custom syntax (“data types”, e.g. Obsidian callouts) is pluggable — see
  * `markdown/dataTypes/` and `markdown/registry.tsx`. Data types may write
@@ -1213,7 +1314,6 @@ export function MarkdownViewer({ vaultId, relPath }: MarkdownViewerProps): React
   const [version, setVersion] = useState(0)
   const reload = useCallback((): void => setVersion((v) => v + 1), [])
   const [savingKey, setSavingKey] = useState<string | null>(null)
-
   // Persists an edited property back into the frontmatter block on disk.
   const commitProperty = useCallback(
     (key: string, text: string, wasList: boolean): void => {
@@ -1332,12 +1432,12 @@ export function MarkdownViewer({ vaultId, relPath }: MarkdownViewerProps): React
               vaultId={vaultId}
             />
           )}
-          <Markdown
-            remarkPlugins={[remarkGfm, remarkDataTypes, remarkSingleHr]}
-            components={markdownComponents}
-          >
-            {current.content ?? ''}
-          </Markdown>
+          <BodyEditor
+            key={relPath}
+            vaultId={vaultId}
+            relPath={relPath}
+            initial={current.content ?? ''}
+          />
         </article>
       </div>
     </div>

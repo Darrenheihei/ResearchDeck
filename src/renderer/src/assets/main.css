@@ -358,6 +358,7 @@ body {
 .md-body img {
   max-width: 100%;
 }
+
 /* Frontmatter properties panel (Obsidian/Notion style) */
 .md-properties {
   display: flex;
@@ -560,7 +561,7 @@ textarea.md-property-input {
 .md-rating {
   display: inline-flex;
   align-items: center;
-  gap: 2px;
+  gap: 0px;
 }
 
 .md-rating.pending {
@@ -578,19 +579,14 @@ textarea.md-property-input {
   border: none;
   background: none;
   cursor: pointer;
-  font-size: 20px;
+  font-size: 15px;
   line-height: 1;
 }
 
+/* Empty star: the same ⭐ glyph, desaturated — identical size to filled. */
 .md-rating-star.empty {
-  color: var(--ink-soft);
-  opacity: 0.5;
-}
-
-/* The ⭐ emoji renders larger than the ☆ text glyph — compensate. */
-.md-rating-star.filled,
-.md-rating-star.ghost {
-  font-size: 13px;
+  filter: grayscale(1);
+  opacity: 0.45;
 }
 
 .md-rating-star.ghost {
@@ -849,6 +845,24 @@ textarea.md-property-input {
   text-align: center;
   color: var(--ink);
   font-size: 11px;
+}
+
+/* Notion-style BlockNote body editor: transparent chrome, article
+   typography, comfortable click area below the content. The editor is
+   full-width and its inline padding matches the property box (1px border +
+   14px padding) so text edges line up with the property rows. */
+.md-wysiwyg-body {
+  min-height: 40vh;
+  cursor: text;
+}
+
+.md-wysiwyg-body .bn-container,
+.md-wysiwyg-body .bn-editor {
+  width: 100%;
+}
+
+.md-wysiwyg-body .bn-editor {
+  padding: 4px 15px;
 }
 
 .md-pdf-preview-pages {
