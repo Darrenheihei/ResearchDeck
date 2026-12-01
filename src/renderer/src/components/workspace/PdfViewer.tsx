@@ -55,6 +55,46 @@ function isLineBreak(node: Node | null): node is HTMLBRElement {
   return node instanceof HTMLBRElement && node.dataset.paraBreak === undefined
 }
 
+interface LayerTextNode {
+  node: Text
+  /** Raw offset of the node's first character (see `textNodesOf`). */
+  start: number
+  len: number
+}
+
+/**
+ * A text layer's text nodes in reading order with their raw offsets — the
+ * scheme `extractPageText` produces: each span's text, plus one separator per
+ * pdf.js line-end marker. Search pieces and the persisted text selection are
+ * expressed in these offsets and mapped back onto the DOM with `pieceRanges`,
+ * so both survive a layer rebuild (zoom) unchanged.
+ */
+function textNodesOf(layer: Element): { nodes: LayerTextNode[]; length: number } {
+  const nodes: LayerTextNode[] = []
+  let acc = 0
+  for (const span of layer.querySelectorAll('span')) {
+    const node = span.firstChild
+    if (!(node instanceof Text)) continue
+    nodes.push({ node, start: acc, len: node.length })
+    acc += node.length
+    if (isLineBreak(span.nextElementSibling)) acc += 1
+  }
+  return { nodes, length: acc }
+}
+
+/** DOM ranges covering the raw offsets [start, end) of a text layer. */
+function pieceRanges(layer: Element, start: number, end: number): Range[] {
+  const ranges: Range[] = []
+  for (const { node, start: at, len } of textNodesOf(layer).nodes) {
+    if (at + len <= start || at >= end) continue
+    const range = new Range()
+    range.setStart(node, Math.max(0, start - at))
+    range.setEnd(node, Math.min(end - at, len))
+    ranges.push(range)
+  }
+  return ranges
+}
+
 /** Standalone page-number text, optionally decorated ("12", "- 3 -", "xiv"). */
 const PAGE_NUMBER_RE = /^(?:[-–—·•\s])*(?:\d{1,4}|[ivxlcdm]{1,7})(?:[-–—·•\s])*$/i
 
@@ -152,11 +192,8 @@ async function extractPageText(
   let domSpanCount = 0
   let domTextLen = 0
   if (layer) {
-    for (const span of layer.querySelectorAll('span')) {
-      domSpanCount++
-      domTextLen += span.textContent?.length ?? 0
-      if (isLineBreak(span.nextElementSibling)) domTextLen++
-    }
+    domSpanCount = layer.querySelectorAll('span').length
+    domTextLen = textNodesOf(layer).length
   }
   const aligned = domSpanCount === nonEmpty && domTextLen === raw.length
   return { text, aligned }
@@ -456,21 +493,24 @@ function splitOverlaps<T extends Box>(strips: T[]): void {
 }
 
 /**
- * Highlight boxes for the part of `range` inside `span`, relative to `origin`.
- * Horizontal extents come from the range's client rects (the exact substring);
- * vertical extents from the span's layout box — pdf.js places that box on the
- * PDF glyph box (top = baseline − ascent·font height, one font height tall),
- * whereas the client rects cover the fallback font's content box, which is
- * taller and spills into the neighbouring lines.
+ * Highlight boxes for the part of `range` inside a text-layer span, relative
+ * to `origin`: the range's client rects — the exact substring horizontally,
+ * and the line's full font content box vertically (ascent + descent of the
+ * fallback font). That box is taller than a PDF's line pitch, so neighbouring
+ * lines overlap; `selectionStrips` splits them at the midpoint, which makes
+ * the strips abut into one continuous block of highlight — no gap, no
+ * double-painted band.
  */
-function coveredBoxes(range: Range, span: HTMLElement, origin: DOMRect): Box[] {
-  const spanRect = span.getBoundingClientRect()
-  const top = spanRect.top - origin.top
-  const bottom = spanRect.bottom - origin.top
+function coveredBoxes(range: Range, origin: DOMRect): Box[] {
   const boxes: Box[] = []
   for (const rect of range.getClientRects()) {
-    if (rect.width <= 0) continue
-    boxes.push({ left: rect.left - origin.left, right: rect.right - origin.left, top, bottom })
+    if (rect.width <= 0 || rect.height <= 0) continue
+    boxes.push({
+      left: rect.left - origin.left,
+      right: rect.right - origin.left,
+      top: rect.top - origin.top,
+      bottom: rect.bottom - origin.top
+    })
   }
   return boxes
 }
@@ -500,6 +540,21 @@ function coveredEnd(range: Range, node: Text): number {
     else lo = mid
   }
   return lo
+}
+
+/** The one renderer behind every PDF highlight (search matches and the text
+ * selection): strips as positioned overlay divs on a page wrapper, so both
+ * always share the same geometry — same boxes in, same height out. */
+function appendStrips(wrapper: HTMLElement, strips: Box[], className: string): void {
+  for (const strip of strips) {
+    const div = document.createElement('div')
+    div.className = className
+    div.style.left = `${strip.left}px`
+    div.style.top = `${strip.top}px`
+    div.style.width = `${strip.right - strip.left}px`
+    div.style.height = `${strip.bottom - strip.top}px`
+    wrapper.append(div)
+  }
 }
 
 interface LinkInfo {
@@ -548,6 +603,19 @@ function PdfBody({ vaultId, relPath }: { vaultId: string; relPath: string }): Re
   const activeMatchRef = useRef(-1)
   const applySearchRef = useRef<() => void>(() => {})
   const paintSelectionRef = useRef<() => void>(() => {})
+  const restoreSelectionRef = useRef<() => void>(() => {})
+  /** The text selection as per-page raw offsets (see `textNodesOf`), kept so
+   * it can be re-created after a text-layer rebuild. */
+  const selectionPiecesRef = useRef<SearchPiece[]>([])
+  /** True while a text layer is being rebuilt: its old nodes are gone, so the
+   * browser's selection is collapsed until `restoreSelection` re-creates it. */
+  const rebuildingRef = useRef(false)
+  /** True from the start of a render pass (zoom/resize) until it settles:
+   * layers are rebuilt one by one and the selection collapses in between. */
+  const renderPassRef = useRef(false)
+  /** A pointer button is down: the user may be dragging a selection, which
+   * `restoreSelection` must never clobber. */
+  const pointerDownRef = useRef(false)
   const pageAlignedRef = useRef(new Map<number, boolean>())
   const healAtRef = useRef(0)
   const [backTarget, setBackTarget] = useState<{ page: number; forward: boolean } | null>(null)
@@ -657,6 +725,10 @@ function PdfBody({ vaultId, relPath }: { vaultId: string; relPath: string }): Re
     let cancelled = false
     let renderTimer: ReturnType<typeof setTimeout> | undefined
     let raf = 0
+    // Each `renderAll` call supersedes the previous run (a new zoom or resize
+    // lands while pages are still being rendered); a stale run must stop
+    // instead of racing the new one over the same text layers.
+    let renderToken = 0
     const inFlight: RenderTask[] = []
     const inFlightText: Array<{ cancel?: () => void }> = []
 
@@ -682,56 +754,41 @@ function PdfBody({ vaultId, relPath }: { vaultId: string; relPath: string }): Re
       pdfPage: PDFPageProxy,
       viewport: PageViewport
     ): Promise<void> => {
-      container.replaceChildren()
-      container.style.width = `${viewport.width}px`
-      container.style.height = `${viewport.height}px`
-      container.style.setProperty('--scale-factor', String(viewport.scale))
-      container.style.setProperty('--total-scale-factor', String(viewport.scale))
-      const layer = new pdfjsLib.TextLayer({
-        textContentSource: pdfPage.streamTextContent(),
-        container,
-        viewport
-      })
-      inFlightText.push(layer)
-      await layer.render()
-      // Tag printed page numbers instead of removing them: the search
-      // highlights map raw string offsets onto this DOM, so the layer's text
-      // must stay in sync with what extractPageText searched. The copy
-      // handler skips tagged spans.
-      const bottomLimit = container.offsetHeight * 0.92
-      const heightLimit = container.offsetHeight * 0.05
-      container.querySelectorAll('span').forEach((span) => {
-        const text = (span.textContent ?? '').trim()
-        if (!text || !PAGE_NUMBER_RE.test(text)) return
-        if (span.offsetHeight > heightLimit) return
-        if (span.offsetTop + span.offsetHeight >= bottomLimit) span.dataset.pageNumber = '1'
-      })
-      // Paragraph-aware copying: insert an extra break at large vertical gaps
-      // (paragraph / column boundaries). The document-level copy handler then
-      // joins lines within a paragraph with spaces and keeps these breaks.
-      const nodes = Array.from(container.querySelectorAll<HTMLElement>('span, br'))
-      const lineTops: number[] = []
-      let expectLineStart = true
-      for (const node of nodes) {
-        if (node instanceof HTMLBRElement) {
-          expectLineStart = true
-          continue
-        }
-        if (!expectLineStart) continue
-        expectLineStart = false
-        lineTops.push(node.offsetTop)
-      }
-      if (lineTops.length > 2) {
-        const diffs: number[] = []
-        for (let i = 1; i < lineTops.length; i++) {
-          const gap = lineTops[i] - lineTops[i - 1]
-          if (gap > 0 && gap < container.offsetHeight * 0.2) diffs.push(gap)
-        }
-        diffs.sort((a, b) => a - b)
-        const pitch = diffs[Math.floor(diffs.length / 2)] || 0
-        const boundaryGap = Math.max(pitch * 1.7, 8)
-        let prevLineTop: number | null = null
-        expectLineStart = true
+      // The layer's nodes are about to be replaced, which collapses the text
+      // selection; keep `paintSelection` from reading that as the user
+      // clearing it until the layer is rebuilt and the selection restored.
+      rebuildingRef.current = true
+      try {
+        container.replaceChildren()
+        container.style.width = `${viewport.width}px`
+        container.style.height = `${viewport.height}px`
+        container.style.setProperty('--scale-factor', String(viewport.scale))
+        container.style.setProperty('--total-scale-factor', String(viewport.scale))
+        const layer = new pdfjsLib.TextLayer({
+          textContentSource: pdfPage.streamTextContent(),
+          container,
+          viewport
+        })
+        inFlightText.push(layer)
+        await layer.render()
+        // Tag printed page numbers instead of removing them: the search
+        // highlights map raw string offsets onto this DOM, so the layer's text
+        // must stay in sync with what extractPageText searched. The copy
+        // handler skips tagged spans.
+        const bottomLimit = container.offsetHeight * 0.92
+        const heightLimit = container.offsetHeight * 0.05
+        container.querySelectorAll('span').forEach((span) => {
+          const text = (span.textContent ?? '').trim()
+          if (!text || !PAGE_NUMBER_RE.test(text)) return
+          if (span.offsetHeight > heightLimit) return
+          if (span.offsetTop + span.offsetHeight >= bottomLimit) span.dataset.pageNumber = '1'
+        })
+        // Paragraph-aware copying: insert an extra break at large vertical gaps
+        // (paragraph / column boundaries). The document-level copy handler then
+        // joins lines within a paragraph with spaces and keeps these breaks.
+        const nodes = Array.from(container.querySelectorAll<HTMLElement>('span, br'))
+        const lineTops: number[] = []
+        let expectLineStart = true
         for (const node of nodes) {
           if (node instanceof HTMLBRElement) {
             expectLineStart = true
@@ -739,106 +796,151 @@ function PdfBody({ vaultId, relPath }: { vaultId: string; relPath: string }): Re
           }
           if (!expectLineStart) continue
           expectLineStart = false
-          if (prevLineTop !== null && Math.abs(node.offsetTop - prevLineTop) > boundaryGap) {
-            // Mark it: pdf.js itself appends <br>s at every end-of-line, and
-            // the copy handler must only honor these paragraph markers.
-            const br = document.createElement('br')
-            br.dataset.paraBreak = '1'
-            node.parentNode?.insertBefore(br, node)
-          }
-          prevLineTop = node.offsetTop
+          lineTops.push(node.offsetTop)
         }
+        if (lineTops.length > 2) {
+          const diffs: number[] = []
+          for (let i = 1; i < lineTops.length; i++) {
+            const gap = lineTops[i] - lineTops[i - 1]
+            if (gap > 0 && gap < container.offsetHeight * 0.2) diffs.push(gap)
+          }
+          diffs.sort((a, b) => a - b)
+          const pitch = diffs[Math.floor(diffs.length / 2)] || 0
+          const boundaryGap = Math.max(pitch * 1.7, 8)
+          let prevLineTop: number | null = null
+          expectLineStart = true
+          for (const node of nodes) {
+            if (node instanceof HTMLBRElement) {
+              expectLineStart = true
+              continue
+            }
+            if (!expectLineStart) continue
+            expectLineStart = false
+            if (prevLineTop !== null && Math.abs(node.offsetTop - prevLineTop) > boundaryGap) {
+              // Mark it: pdf.js itself appends <br>s at every end-of-line, and
+              // the copy handler must only honor these paragraph markers.
+              const br = document.createElement('br')
+              br.dataset.paraBreak = '1'
+              node.parentNode?.insertBefore(br, node)
+            }
+            prevLineTop = node.offsetTop
+          }
+        }
+        if (searchOpenRef.current) applySearchRef.current()
+      } finally {
+        rebuildingRef.current = false
       }
-      if (searchOpenRef.current) applySearchRef.current()
+      // Re-create the text selection on the rebuilt layer (like the search
+      // highlights above, it is kept as offsets across the rebuild).
+      restoreSelectionRef.current()
     }
 
     const renderAll = (): void => {
+      const token = ++renderToken
+      // Until this pass settles, text layers are rebuilt one by one, which
+      // collapses the text selection along the way; paintSelection must not
+      // read that as the user clearing it.
+      renderPassRef.current = true
       for (const t of inFlight) t.cancel()
       inFlight.length = 0
       cancelTextLayers()
       const base = Math.min(scroller.clientWidth - 48, BASE_MAX) // inner px-6 padding
-      if (base <= 0) return
+      if (base <= 0) {
+        renderPassRef.current = false
+        return
+      }
       const displayWidth = base * (zoomRef.current ?? 1)
       // Keep the reading position roughly stable across zoom changes.
       const ratio = scroller.scrollHeight > 0 ? scroller.scrollTop / scroller.scrollHeight : 0
       const dpr = window.devicePixelRatio || 1
 
       const run = async (): Promise<void> => {
-        for (let n = 1; n <= doc.numPages; n++) {
-          if (cancelled) return
-          try {
-            const pdfPage = await doc.getPage(n)
-            if (cancelled) return
-            const unit = pdfPage.getViewport({ scale: 1 })
-            const viewport = pdfPage.getViewport({ scale: (displayWidth / unit.width) * dpr })
-            const canvas = scroller.querySelector<HTMLCanvasElement>(`canvas[data-page="${n}"]`)
-            const wrapper = canvas?.closest<HTMLDivElement>('[data-page-wrapper]')
-            if (!canvas || !wrapper) continue
-            // Render offscreen; the previously drawn bitmap stays visible
-            // until the new one swaps in atomically.
-            const off = document.createElement('canvas')
-            off.width = viewport.width
-            off.height = viewport.height
-            const offCtx = off.getContext('2d')
-            if (!offCtx) continue
-            const task = pdfPage.render({ canvas: off, canvasContext: offCtx, viewport })
-            inFlight.push(task)
-            await task.promise
-            if (cancelled) return
-            canvas.width = viewport.width
-            canvas.height = viewport.height
-            canvas.getContext('2d')?.drawImage(off, 0, 0)
-            // Rebuild the selectable text layer at CSS-pixel scale (no dpr —
-            // it is positioned vectorially, so no retina multiplier needed).
-            const textDiv = wrapper.querySelector<HTMLDivElement>('.textLayer')
-            if (textDiv) {
-              const cssViewport = pdfPage.getViewport({ scale: displayWidth / unit.width })
-              await buildTextLayer(textDiv, pdfPage, cssViewport)
-              if (cancelled) return
-              textDiv.dataset.renderWidth = String(displayWidth)
-              textDiv.style.transform = 'none'
-            }
-            // Link annotations from the PDF itself — clickable overlays for
-            // citation/figure/section jumps and external URLs.
-            const annotationDiv = wrapper.querySelector<HTMLDivElement>('.annotationLayer')
-            if (annotationDiv && !annotationDiv.hasChildNodes()) {
-              void (async () => {
-                const links = await getLinkAnnotations(pdfPage)
-                if (cancelled) return
-                const vp = pdfPage.getViewport({ scale: 1 })
-                for (const link of links) {
-                  const [x0, y0, x1, y1] = link.rect
-                  const div = document.createElement('div')
-                  div.className = 'link-annotation'
-                  div.title = link.url ?? 'Go to link target'
-                  div.style.left = `${((x0 / vp.width) * 100).toFixed(2)}%`
-                  div.style.top = `${(((vp.height - y1) / vp.height) * 100).toFixed(2)}%`
-                  div.style.width = `${(((x1 - x0) / vp.width) * 100).toFixed(2)}%`
-                  div.style.height = `${(((y1 - y0) / vp.height) * 100).toFixed(2)}%`
-                  div.addEventListener('click', () => {
-                    const selection = document.getSelection()
-                    if (selection && !selection.isCollapsed) return
-                    if (link.url) {
-                      window.open(link.url, '_blank')
-                      return
-                    }
-                    void jumpToDest(link.dest).then((target) => {
-                      if (target !== null) recordJump(target)
+        const stale = (): boolean => cancelled || token !== renderToken
+        try {
+          for (let n = 1; n <= doc.numPages; n++) {
+            if (stale()) return
+            try {
+              const pdfPage = await doc.getPage(n)
+              if (stale()) return
+              const unit = pdfPage.getViewport({ scale: 1 })
+              const viewport = pdfPage.getViewport({ scale: (displayWidth / unit.width) * dpr })
+              const canvas = scroller.querySelector<HTMLCanvasElement>(`canvas[data-page="${n}"]`)
+              const wrapper = canvas?.closest<HTMLDivElement>('[data-page-wrapper]')
+              if (!canvas || !wrapper) continue
+              // Render offscreen; the previously drawn bitmap stays visible
+              // until the new one swaps in atomically.
+              const off = document.createElement('canvas')
+              off.width = viewport.width
+              off.height = viewport.height
+              const offCtx = off.getContext('2d')
+              if (!offCtx) continue
+              const task = pdfPage.render({ canvas: off, canvasContext: offCtx, viewport })
+              inFlight.push(task)
+              await task.promise
+              if (stale()) return
+              canvas.width = viewport.width
+              canvas.height = viewport.height
+              canvas.getContext('2d')?.drawImage(off, 0, 0)
+              // Rebuild the selectable text layer at CSS-pixel scale (no dpr —
+              // it is positioned vectorially, so no retina multiplier needed).
+              const textDiv = wrapper.querySelector<HTMLDivElement>('.textLayer')
+              if (textDiv) {
+                const cssViewport = pdfPage.getViewport({ scale: displayWidth / unit.width })
+                await buildTextLayer(textDiv, pdfPage, cssViewport)
+                if (stale()) return
+                textDiv.dataset.renderWidth = String(displayWidth)
+                textDiv.style.transform = 'none'
+              }
+              // Link annotations from the PDF itself — clickable overlays for
+              // citation/figure/section jumps and external URLs.
+              const annotationDiv = wrapper.querySelector<HTMLDivElement>('.annotationLayer')
+              if (annotationDiv && !annotationDiv.hasChildNodes()) {
+                void (async () => {
+                  const links = await getLinkAnnotations(pdfPage)
+                  if (cancelled) return
+                  const vp = pdfPage.getViewport({ scale: 1 })
+                  for (const link of links) {
+                    const [x0, y0, x1, y1] = link.rect
+                    const div = document.createElement('div')
+                    div.className = 'link-annotation'
+                    div.title = link.url ?? 'Go to link target'
+                    div.style.left = `${((x0 / vp.width) * 100).toFixed(2)}%`
+                    div.style.top = `${(((vp.height - y1) / vp.height) * 100).toFixed(2)}%`
+                    div.style.width = `${(((x1 - x0) / vp.width) * 100).toFixed(2)}%`
+                    div.style.height = `${(((y1 - y0) / vp.height) * 100).toFixed(2)}%`
+                    div.addEventListener('click', () => {
+                      const selection = document.getSelection()
+                      if (selection && !selection.isCollapsed) return
+                      if (link.url) {
+                        window.open(link.url, '_blank')
+                        return
+                      }
+                      void jumpToDest(link.dest).then((target) => {
+                        if (target !== null) recordJump(target)
+                      })
                     })
-                  })
-                  annotationDiv.append(div)
-                }
-              })()
+                    annotationDiv.append(div)
+                  }
+                })()
+              }
+            } catch {
+              // Render cancelled (tab switch / resize) — nothing to do.
             }
-          } catch {
-            // Render cancelled (tab switch / resize) — nothing to do.
+          }
+          if (stale()) return
+          scroller.scrollTop = ratio * scroller.scrollHeight
+          // Text layers may have been rebuilt while a search was live — resync
+          // the search so its offsets match the settled DOM.
+          if (searchOpenRef.current) void runSearch(searchQueryRef.current)
+        } finally {
+          // A superseded run leaves the flag to its successor.
+          if (!stale()) {
+            renderPassRef.current = false
+            // Settled: repaint — restores the overlays, or clears them if the
+            // selection could not be re-created.
+            paintSelectionRef.current()
           }
         }
-        if (cancelled) return
-        scroller.scrollTop = ratio * scroller.scrollHeight
-        // Text layers may have been rebuilt while a search was live — resync
-        // the search so its offsets match the settled DOM.
-        if (searchOpenRef.current) void runSearch(searchQueryRef.current)
       }
       void run()
     }
@@ -1066,11 +1168,11 @@ function PdfBody({ vaultId, relPath }: { vaultId: string; relPath: string }): Re
   // DOM Ranges), then paints them as absolutely-positioned overlays —
   // pixel-accurate at the current zoom, and re-applied whenever zoom/rebuild
   // refreshes the text layers. Each match's boxes go through
-  // `selectionStrips`: grouped into lines and split where neighbouring lines
-  // overlap, so a highlight hugs the matched text on its own line (never a
-  // block spanning two lines) and never double-paints; a final pass applies
-  // the same split across matches on adjacent lines. The active match is
-  // appended last so it paints on top.
+  // `selectionStrips`: grouped into lines, each line a full-height strip, and
+  // neighbouring lines split at the midpoint so they abut into one continuous
+  // block — never a rectangle spanning two lines, never a double-painted
+  // band; a final pass applies the same split across matches on adjacent
+  // lines. The active match is appended last so it paints on top.
   const applySearchHighlights = useCallback((): void => {
     const scroller = scrollerRef.current
     scroller?.querySelectorAll('.search-highlight').forEach((el) => el.remove())
@@ -1097,21 +1199,9 @@ function PdfBody({ vaultId, relPath }: { vaultId: string; relPath: string }): Re
         }
         const wrapRect = wrapper.getBoundingClientRect()
         const boxes: Box[] = []
-        let acc = 0
-        for (const span of layer.querySelectorAll('span')) {
-          const node = span.firstChild
-          if (!(node instanceof Text)) continue
-          const len = node.length
-          const segStart = acc
-          acc += len
-          // Step over the extraction's line-end separator (see extractPageText).
-          if (isLineBreak(span.nextElementSibling)) acc += 1
-          if (segStart + len <= piece.start || segStart >= piece.end) continue
-          const range = new Range()
-          range.setStart(node, Math.max(0, piece.start - segStart))
-          range.setEnd(node, Math.min(piece.end - segStart, len))
+        for (const range of pieceRanges(layer, piece.start, piece.end)) {
           match.dom.push(range)
-          boxes.push(...coveredBoxes(range, span, wrapRect))
+          boxes.push(...coveredBoxes(range, wrapRect))
         }
         const strips = perWrapper.get(wrapper) ?? []
         strips.push(...selectionStrips(boxes, 0).map((strip) => ({ ...strip, active })))
@@ -1121,16 +1211,16 @@ function PdfBody({ vaultId, relPath }: { vaultId: string; relPath: string }): Re
     for (const [wrapper, strips] of perWrapper) {
       splitOverlaps(strips)
       // The active match last, so it paints over its neighbours.
-      strips.sort((a, b) => Number(a.active) - Number(b.active))
-      for (const strip of strips) {
-        const div = document.createElement('div')
-        div.className = `search-highlight${strip.active ? ' search-highlight-active' : ''}`
-        div.style.left = `${strip.left}px`
-        div.style.top = `${strip.top}px`
-        div.style.width = `${strip.right - strip.left}px`
-        div.style.height = `${strip.bottom - strip.top}px`
-        wrapper.append(div)
-      }
+      appendStrips(
+        wrapper,
+        strips.filter((strip) => !strip.active),
+        'search-highlight'
+      )
+      appendStrips(
+        wrapper,
+        strips.filter((strip) => strip.active),
+        'search-highlight search-highlight-active'
+      )
     }
     // Auto-heal: a layer inconsistent with the extraction carries duplicated
     // or partial text — rebuild and resync (debounced).
@@ -1291,48 +1381,91 @@ function PdfBody({ vaultId, relPath }: { vaultId: string; relPath: string }): Re
   // drawn here as page overlays instead, from the same geometry the search
   // highlights use (`coveredBoxes` + `selectionStrips`): clipped per selected
   // text-layer span. Repainted on every selection change and after
-  // zoom/rescale (the overlays live in page coordinates).
+  // zoom/rescale (the overlays live in page coordinates). The selection is
+  // also recorded as per-page offsets (`selectionPiecesRef`) so it survives a
+  // text-layer rebuild — see `restoreSelection`.
   const paintSelection = useCallback((): void => {
+    // A rebuild replaces the selected nodes and the browser collapses the
+    // selection meanwhile; that is not the user clearing it.
+    if (rebuildingRef.current) return
     const scroller = scrollerRef.current
     if (!scroller) return
     const sel = document.getSelection()
     const range = sel !== null && sel.rangeCount > 0 && !sel.isCollapsed ? sel.getRangeAt(0) : null
+    if (range === null && renderPassRef.current) {
+      // Mid-render-pass collapse (a layer being rebuilt): keep the recorded
+      // selection and the overlays until the pass restores it.
+      return
+    }
     const wrappers = scroller.querySelectorAll<HTMLDivElement>('[data-page-wrapper]')
     for (const wrapper of wrappers) {
       wrapper.querySelectorAll('.selection-highlight').forEach((el) => el.remove())
     }
-    if (range === null) return
-    for (const wrapper of wrappers) {
-      const layer = wrapper.querySelector<HTMLElement>('.textLayer')
-      // Only spans inside the text layers count, so a selection reaching
-      // outside the PDF never paints onto it.
-      if (!layer || !range.intersectsNode(layer)) continue
-      const wrapRect = wrapper.getBoundingClientRect()
-      const boxes: Box[] = []
-      for (const span of layer.querySelectorAll('span')) {
-        if (!range.intersectsNode(span)) continue
-        const node = span.firstChild
-        if (!(node instanceof Text) || node.length === 0) continue
-        const start = coveredStart(range, node)
-        const end = coveredEnd(range, node)
-        if (end <= start) continue
-        const part = new Range()
-        part.setStart(node, start)
-        part.setEnd(node, end)
-        boxes.push(...coveredBoxes(part, span, wrapRect))
-      }
-      for (const strip of selectionStrips(boxes)) {
-        const div = document.createElement('div')
-        div.className = 'selection-highlight'
-        div.style.left = `${strip.left}px`
-        div.style.top = `${strip.top}px`
-        div.style.width = `${strip.right - strip.left}px`
-        div.style.height = `${strip.bottom - strip.top}px`
-        wrapper.append(div)
+    const pieces: SearchPiece[] = []
+    if (range !== null) {
+      for (const wrapper of wrappers) {
+        const layer = wrapper.querySelector<HTMLElement>('.textLayer')
+        // Only spans inside the text layers count, so a selection reaching
+        // outside the PDF never paints onto it.
+        if (!layer || !range.intersectsNode(layer)) continue
+        const wrapRect = wrapper.getBoundingClientRect()
+        const boxes: Box[] = []
+        let pieceStart = Infinity
+        let pieceEnd = -Infinity
+        for (const { node, start: at } of textNodesOf(layer).nodes) {
+          if (node.length === 0 || !range.intersectsNode(node)) continue
+          const start = coveredStart(range, node)
+          const end = coveredEnd(range, node)
+          if (end <= start) continue
+          const part = new Range()
+          part.setStart(node, start)
+          part.setEnd(node, end)
+          boxes.push(...coveredBoxes(part, wrapRect))
+          pieceStart = Math.min(pieceStart, at + start)
+          pieceEnd = Math.max(pieceEnd, at + end)
+        }
+        if (pieceEnd > pieceStart) {
+          pieces.push({
+            page: Number(wrapper.dataset.pageWrapper),
+            start: pieceStart,
+            end: pieceEnd
+          })
+        }
+        appendStrips(wrapper, selectionStrips(boxes), 'selection-highlight')
       }
     }
+    selectionPiecesRef.current = pieces
   }, [])
   paintSelectionRef.current = paintSelection
+
+  // After a text-layer rebuild (every zoom change ends in one) the DOM
+  // selection is gone — its nodes were replaced. Re-create it from the stored
+  // offsets, exactly like the search highlights are re-mapped, so both the
+  // highlight and ⌘C keep working. The resulting selectionchange repaints.
+  const restoreSelection = useCallback((): void => {
+    const pieces = selectionPiecesRef.current
+    const scroller = scrollerRef.current
+    const sel = document.getSelection()
+    if (pieces.length === 0 || !scroller || !sel) return
+    // A drag in progress owns the selection; it is re-recorded when it ends.
+    if (pointerDownRef.current) return
+    // Otherwise always re-create it — even when it is not collapsed: after the
+    // first of two selected pages is rebuilt, what remains is a half-destroyed
+    // range from the new layer's start, not a selection worth keeping.
+    const ranges: Range[] = []
+    for (const piece of pieces) {
+      const layer = scroller.querySelector(`[data-page-wrapper="${piece.page}"] .textLayer`)
+      if (layer) ranges.push(...pieceRanges(layer, piece.start, piece.end))
+    }
+    if (ranges.length === 0) {
+      selectionPiecesRef.current = []
+      return
+    }
+    const first = ranges[0]
+    const last = ranges[ranges.length - 1]
+    sel.setBaseAndExtent(first.startContainer, first.startOffset, last.endContainer, last.endOffset)
+  }, [])
+  restoreSelectionRef.current = restoreSelection
 
   // Repaint the selection highlight on every selection change, throttled to
   // one paint per frame (selectionchange fires continuously during a drag).
@@ -1349,6 +1482,28 @@ function PdfBody({ vaultId, relPath }: { vaultId: string; relPath: string }): Re
     return () => {
       document.removeEventListener('selectionchange', schedule)
       if (raf !== 0) cancelAnimationFrame(raf)
+    }
+  }, [])
+
+  // Track pointer drags, so a selection being made right now is never
+  // clobbered by `restoreSelection`. A pointer interaction that ends with no
+  // selection (a click) is a deliberate clear: forget the recorded selection
+  // so a render pass in flight cannot resurrect it.
+  useEffect(() => {
+    const down = (): void => {
+      pointerDownRef.current = true
+    }
+    const up = (): void => {
+      pointerDownRef.current = false
+      if (document.getSelection()?.isCollapsed) selectionPiecesRef.current = []
+    }
+    window.addEventListener('pointerdown', down)
+    window.addEventListener('pointerup', up)
+    window.addEventListener('pointercancel', up)
+    return () => {
+      window.removeEventListener('pointerdown', down)
+      window.removeEventListener('pointerup', up)
+      window.removeEventListener('pointercancel', up)
     }
   }, [])
 
