@@ -865,6 +865,15 @@ textarea.md-property-input {
   padding: 4px 15px;
 }
 
+/* No indent-guide lines anywhere in the editor: indented/nested blocks must
+   not get the vertical line on their left. BlockNote draws it as a ::before
+   border on every block inside a nested block group; `display: none` +
+   `!important` wins against the library's higher-specificity border rule
+   regardless of stylesheet injection order. */
+.md-wysiwyg-body .bn-block-group .bn-block-group .bn-block-outer::before {
+  display: none !important;
+}
+
 /* Callout blocks stretch across the entire content width (they are flex
    children inside BlockNote's `.bn-block-content` and would otherwise
    size to fit their text). */

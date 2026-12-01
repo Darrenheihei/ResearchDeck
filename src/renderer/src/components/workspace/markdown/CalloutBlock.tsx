@@ -13,7 +13,7 @@ import {
   type ReactCustomBlockRenderProps
 } from '@blocknote/react'
 import { useEffect, useRef, useState } from 'react'
-import { Info } from 'lucide-react'
+import { CircleHelp, Info } from 'lucide-react'
 import type { LucideIcon } from 'lucide-react'
 /* eslint-disable react-hooks/refs -- The block renders through BlockNote's
    node-view framework: the title input and the nested-block slot are wired
@@ -21,6 +21,7 @@ import type { LucideIcon } from 'lucide-react'
    framework expects them to be used. */
 import { CALLOUT_COLORS, CALLOUT_ICONS, CALLOUT_TITLES } from './dataTypes/callout'
 import './dataTypes/callout.css'
+import { QaAnswerBlockSpec, QaBlockSpec } from './QaBlock'
 
 /**
  * Obsidian-style callout as a custom BlockNote block.
@@ -345,9 +346,11 @@ const CalloutBlockSpec = createReactBlockSpec(calloutConfig, {
   )
 })
 
-/** The note-body editor schema: BlockNote defaults plus the callout block. */
+/** The note-body editor schema: BlockNote defaults plus the callout and
+ * Q&A blocks (both converted by the pre-parser below). `qaAnswer` is the
+ * divider block between a Q&A card's question lines and its answer lines. */
 export const bodySchema = BlockNoteSchema.create().extend({
-  blockSpecs: { callout: CalloutBlockSpec() }
+  blockSpecs: { callout: CalloutBlockSpec(), qa: QaBlockSpec(), qaAnswer: QaAnswerBlockSpec() }
 })
 
 type BodyEditor = BlockNoteEditor<
@@ -373,6 +376,26 @@ export function calloutSlashMenuItem(editor: BodyEditor): DefaultReactSuggestion
   }
 }
 
+/** The `/` slash-menu item that inserts an empty Q&A card at the cursor. */
+export function qaSlashMenuItem(editor: BodyEditor): DefaultReactSuggestionItem {
+  return {
+    title: 'Q & A',
+    badge: '> [!que] [ ]',
+    aliases: ['question', 'qa', 'q&a', 'answer', 'flashcard', 'study'],
+    group: 'Advanced',
+    icon: <CircleHelp size={18} />,
+    onItemClick: () => {
+      insertOrUpdateBlockForSlashMenu(editor, {
+        type: 'qa',
+        props: { answered: false },
+        // The answer section exists from the start (collapsed): the divider
+        // followed by an empty first line.
+        children: [{ type: 'qaAnswer' }, { type: 'paragraph' }]
+      })
+    }
+  }
+}
+
 /** Load: parse the note body markdown line by line, promoting contiguous
  * `> [!type] Title` quote runs into callout blocks. Their inner lines are
  * recursively parsed, so nested block types (code blocks, lists, even other
@@ -384,6 +407,11 @@ export function parseCalloutsFromMarkdown(editor: BodyEditor, markdown: string):
 const CALLOUT_LINE_RE = /^> ?/
 const CALLOUT_MARKER_LINE_RE = /^\[!([A-Za-z-]+)\]([+-]?) ?(.*)$/
 const FENCE_RE = /^\s*```/
+/** `[!ans]` at a line start (tolerating stray leading whitespace, e.g. after
+ * `>  ` with two spaces), optionally followed by the first answer line. */
+const ANS_MARKER_LINE_RE = /^[ \t]*\[!ans\][ \t]*(.*)$/
+/** `[ ]` / `[x]` checkbox right after a `[!que]` marker (+ optional text). */
+const QA_CHECKBOX_RE = /^\[([ xX])\][ \t]*(.*)$/
 
 function parseSegments(editor: BodyEditor, lines: string[]): LooseBlock[] {
   const blocks: LooseBlock[] = []
@@ -420,6 +448,17 @@ function parseSegments(editor: BodyEditor, lines: string[]): LooseBlock[] {
       }
       const match = CALLOUT_MARKER_LINE_RE.exec(quoteLines[0] ?? '')
       if (match === null) {
+        // Answer marker with stray leading whitespace (`>  [!ans]`): the
+        // quote run continues the previous question's answer.
+        const ansOnly = ANS_MARKER_LINE_RE.exec(quoteLines[0] ?? '')
+        const previous = blocks[blocks.length - 1]
+        if (ansOnly !== null && previous !== undefined && previous.type === 'qa') {
+          previous.children = [
+            ...((previous.children as LooseBlock[] | undefined) ?? []),
+            ...parseSegments(editor, [ansOnly[1], ...quoteLines.slice(1)])
+          ]
+          continue
+        }
         // A plain quote without a callout marker: keep it as a quote block.
         blocks.push(
           ...(editor.tryParseMarkdownToBlocks(
@@ -431,6 +470,30 @@ function parseSegments(editor: BodyEditor, lines: string[]): LooseBlock[] {
       const variant = match[1].toLowerCase()
       const fold = match[2] === '+' ? 'open' : match[2] === '-' ? 'closed' : 'none'
       const title = match[3].trim()
+
+      // Q&A: `> [!que] [ ]` / `[x]` opens a question. Lines up to the
+      // `[!ans]` marker are the question; the rest, the answer (children).
+      if (variant === 'que') {
+        const checkbox = QA_CHECKBOX_RE.exec(match[3])
+        if (checkbox !== null) {
+          blocks.push(parseQa(editor, checkbox[1] !== ' ', [checkbox[2], ...quoteLines.slice(1)]))
+          continue
+        }
+      }
+      // Blank-line layout: an `[!ans]` blockquote following a question (a
+      // blank line splits the two into separate quote runs) carries that
+      // question's answer — append it instead of a standalone block.
+      if (variant === 'ans') {
+        const previous = blocks[blocks.length - 1]
+        if (previous !== undefined && previous.type === 'qa') {
+          previous.children = [
+            ...((previous.children as LooseBlock[] | undefined) ?? []),
+            ...parseSegments(editor, [match[3], ...quoteLines.slice(1)])
+          ]
+          continue
+        }
+      }
+
       // First inner paragraph = the callout's body text; any further inner
       // blocks = nested children.
       const inner = parseSegments(editor, quoteLines.slice(1))
@@ -450,18 +513,70 @@ function parseSegments(editor: BodyEditor, lines: string[]): LooseBlock[] {
   return blocks
 }
 
+/** A paragraph with no text (only empty text items). */
+function isEmptyParagraph(block: LooseBlock): boolean {
+  if (block.type !== 'paragraph') return false
+  const items = Array.isArray(block.content) ? block.content : []
+  return (
+    items.length === 0 || items.every((item) => item.type === 'text' && (item.text ?? '') === '')
+  )
+}
+
+/**
+ * Build a `qa` block from its quote lines (the marker line's remainder
+ * first). Lines up to the `[!ans]` marker are the question: its first block
+ * becomes the card's own inline content, any further blocks nested question
+ * lines (like a callout's children). The lines after the marker are the
+ * answer — nested blocks after a `qaAnswer` divider block (which renders the
+ * "Show / Hide answer" row between the two sections).
+ */
+function parseQa(editor: BodyEditor, answered: boolean, lines: string[]): LooseBlock {
+  const ansIndex = lines.findIndex((line) => ANS_MARKER_LINE_RE.test(line))
+  const questionLines = ansIndex === -1 ? lines : lines.slice(0, ansIndex)
+  const answerLines =
+    ansIndex === -1
+      ? []
+      : [lines[ansIndex].replace(ANS_MARKER_LINE_RE, '$1'), ...lines.slice(ansIndex + 1)]
+  const questionBlocks = parseSegments(editor, questionLines)
+  const first = questionBlocks[0]
+  const content: LooseInlineItem[] =
+    first !== undefined && first.type === 'paragraph'
+      ? ((first.content ?? []) as LooseInlineItem[])
+      : []
+  const questionChildren =
+    first !== undefined && first.type === 'paragraph' ? questionBlocks.slice(1) : questionBlocks
+  const answerBlocks = ansIndex === -1 ? [] : parseSegments(editor, answerLines)
+  return {
+    type: 'qa',
+    props: { answered },
+    content,
+    // Every card has an answer section: the divider followed by at least one
+    // line — an empty one when the file has no answer yet.
+    children: [
+      ...questionChildren,
+      { type: 'qaAnswer' },
+      ...(answerBlocks.length > 0 ? answerBlocks : [{ type: 'paragraph' }])
+    ]
+  }
+}
+
 type MarkdownBlock = typeof bodySchema.PartialBlock
 
 /** Save: serialize the note body to markdown. Callout blocks become
- * `> [!type] Title` quotes; their own body and each nested child block are
- * separated by blank `>` lines so the block boundaries survive a reload
- * (consecutive `> ` lines would otherwise merge into one paragraph). A
- * nested callout becomes a `>> [!type]` quote, Obsidian style. */
+ * `> [!type] Title` quotes and Q&A blocks `> [!que] [ ]` / `> [!ans]` quotes;
+ * their own body and each nested child block are separated by blank `>`
+ * lines so the block boundaries survive a reload (consecutive `> ` lines
+ * would otherwise merge into one paragraph). Nested callouts/Q&As become
+ * `>> [!type]` quotes, Obsidian style. */
 export async function calloutsToMarkdown(editor: BodyEditor): Promise<string> {
   const parts: string[] = []
   for (const block of editor.document as unknown as LooseBlock[]) {
+    // A stray divider (outside a Q&A card) has no markdown of its own.
+    if (block.type === 'qaAnswer') continue
     if (block.type === 'callout') {
       parts.push(await calloutBlockToMarkdown(editor, block))
+    } else if (block.type === 'qa') {
+      parts.push(await qaBlockToMarkdown(editor, block))
     } else {
       parts.push(await editor.blocksToMarkdownLossy([block as unknown as MarkdownBlock]))
     }
@@ -499,23 +614,93 @@ async function calloutBlockToMarkdown(
   }
 
   // Nested child blocks, each quoted line by line and separated by a blank
-  // quote line so paragraphs stay distinct blocks on reload. Nested
-  // callouts recurse with a deeper prefix (>> [!type]).
+  // quote line so paragraphs stay distinct blocks on reload.
   const children = (block.children ?? []) as LooseBlock[]
   if (children.length > 0) {
     if (ownMarkdown !== '') lines.push(`${quotePrefix}>`)
     for (const child of children) {
-      const childMarkdown =
-        child.type === 'callout'
-          ? await calloutBlockToMarkdown(editor, child, `${quotePrefix}> `)
-          : (await editor.blocksToMarkdownLossy([child as unknown as MarkdownBlock])).replace(
-              /^/gm,
-              `${quotePrefix}> `
-            )
-      lines.push(childMarkdown)
+      lines.push(await childToMarkdown(editor, child, `${quotePrefix}> `))
       lines.push(`${quotePrefix}>`)
     }
     lines.pop()
+  }
+
+  return lines.join('\n')
+}
+
+/** One nested child block as quoted markdown. Callouts and Q&A blocks recurse
+ * (deeper quote prefix, Obsidian style); any other block goes through
+ * BlockNote's serializer with every line quoted. */
+async function childToMarkdown(
+  editor: BodyEditor,
+  child: LooseBlock,
+  quotePrefix: string
+): Promise<string> {
+  if (child.type === 'qa') return qaBlockToMarkdown(editor, child, quotePrefix)
+  if (child.type === 'callout') return calloutBlockToMarkdown(editor, child, quotePrefix)
+  // A stray divider (outside a Q&A card) has no markdown of its own.
+  if (child.type === 'qaAnswer') return quotePrefix.trimEnd()
+  // trimEnd: the serializer's trailing newline would otherwise become a
+  // stray `> ` line after every child block.
+  const markdown = (
+    await editor.blocksToMarkdownLossy([child as unknown as MarkdownBlock])
+  ).trimEnd()
+  return markdown === '' ? quotePrefix.trimEnd() : markdown.replace(/^/gm, quotePrefix)
+}
+
+/** Save: a Q&A block as the `> [!que] [ ]` question quote (its own line, then
+ * each further question line) followed by the `> [!ans]` answer quote — the
+ * format the reading view (`dataTypes/qa`) renders. Question and answer lines
+ * are the nested children, split at the `qaAnswer` divider; without a divider
+ * there is no answer yet and no marker is written. */
+async function qaBlockToMarkdown(
+  editor: BodyEditor,
+  block: LooseBlock,
+  quotePrefix = ''
+): Promise<string> {
+  const answered = block.props?.answered === true
+  const lines: string[] = [`${quotePrefix}> [!que] ${answered ? '[x]' : '[ ]'}`]
+
+  const own = {
+    type: 'quote',
+    props: { backgroundColor: 'default', textColor: 'default' },
+    content: block.content ?? []
+  }
+  const ownMarkdown = (
+    await editor.blocksToMarkdownLossy([own as unknown as MarkdownBlock])
+  ).trimEnd()
+  if (ownMarkdown !== '') {
+    lines.push(...ownMarkdown.split('\n').map((line) => `${quotePrefix}${line}`))
+  }
+
+  const children = (block.children ?? []) as LooseBlock[]
+  const dividerAt = children.findIndex((child) => child.type === 'qaAnswer')
+  const questionChildren = dividerAt === -1 ? children : children.slice(0, dividerAt)
+  const answerChildren = dividerAt === -1 ? [] : children.slice(dividerAt + 1)
+  // Further question lines (blocks after the card's own line), each separated
+  // by a blank quote line so they stay distinct blocks on reload.
+  if (questionChildren.length > 0) {
+    if (ownMarkdown !== '') lines.push(`${quotePrefix}>`)
+    for (const child of questionChildren) {
+      lines.push(await childToMarkdown(editor, child, `${quotePrefix}> `))
+      lines.push(`${quotePrefix}>`)
+    }
+    lines.pop()
+  }
+  // The answer: the blocks after the divider, under the `[!ans]` marker. When
+  // every answer line is empty only the bare marker is written (the parser
+  // re-creates the empty first line on load), so a fresh card does not gain
+  // trailing blank quote lines.
+  if (dividerAt !== -1) {
+    lines.push(`${quotePrefix}> [!ans]`)
+    const hasContent = answerChildren.some((child) => !isEmptyParagraph(child))
+    if (hasContent) {
+      for (const child of answerChildren) {
+        lines.push(await childToMarkdown(editor, child, `${quotePrefix}> `))
+        lines.push(`${quotePrefix}>`)
+      }
+      lines.pop()
+    }
   }
 
   return lines.join('\n')

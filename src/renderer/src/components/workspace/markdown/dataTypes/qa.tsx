@@ -328,17 +328,19 @@ function QaView({
           )}
         </button>
         <span className="qa-number">Q{payload.number}</span>
-        <button
-          type="button"
-          className={deleting ? 'qa-delete pending' : 'qa-delete'}
-          title="Delete question"
-          aria-label="Delete question"
-          disabled={deleting}
-          onClick={deleteThis}
-        >
-          <Trash2 className="qa-delete-icon" />
-        </button>
       </div>
+      {/* Delete control mirrors the legend chip on the right border; it is
+          revealed on hover (opacity, so the layout never shifts). */}
+      <button
+        type="button"
+        className={deleting ? 'qa-delete pending' : 'qa-delete'}
+        title="Delete question"
+        aria-label="Delete question"
+        disabled={deleting}
+        onClick={deleteThis}
+      >
+        <Trash2 className="qa-delete-icon" />
+      </button>
       <div className="qa-head">
         <div className="qa-question">{payload.question}</div>
         {hasAnswer && (

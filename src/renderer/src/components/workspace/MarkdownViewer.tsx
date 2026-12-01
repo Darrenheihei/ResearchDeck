@@ -12,11 +12,18 @@ import { BlockNoteView } from '@blocknote/mantine'
 import '@blocknote/mantine/style.css'
 import {
   calloutSlashMenuItem,
+  qaSlashMenuItem,
   bodySchema,
   calloutsToMarkdown,
   parseCalloutsFromMarkdown
 } from './markdown/CalloutBlock'
 import { setMarkdownHost } from './markdown/host'
+import {
+  handleQaDividerKey,
+  handleQaEmptyQuestionBackspace,
+  onEdgeVisualLine
+} from './markdown/QaBlock'
+import type { QaEditorLike } from './markdown/QaBlock'
 import { useVault } from '../../state/VaultContext'
 import { parseFrontmatter } from './markdown/frontmatter'
 import type { FrontmatterData, FrontmatterValue } from './markdown/frontmatter'
@@ -299,8 +306,56 @@ function BodyEditor({
     const el = wrapperRef.current
     if (el === null) return
     const onKeyDown = (e: KeyboardEvent): void => {
+      // Q&A cards: keyboard flow across the question/answer divider — Enter on
+      // an empty last question line or ArrowDown at its end moves into the
+      // first answer line; ArrowUp at the start of the first answer line moves
+      // back to the last question line; Backspace at the start of the first
+      // answer line steps back into the question; Backspace at the start of an
+      // empty question removes the card (instead of leaving its divider nested
+      // under a plain paragraph). Handled before the editor's own keymap.
+      if (
+        (e.key === 'Enter' ||
+          e.key === 'Backspace' ||
+          e.key === 'ArrowDown' ||
+          e.key === 'ArrowUp') &&
+        !e.metaKey &&
+        !e.ctrlKey &&
+        !e.altKey &&
+        (e.key === 'Enter' || !e.shiftKey)
+      ) {
+        const { $from } = editor.prosemirrorView.state.selection
+        const atStart = $from.parentOffset === 0
+        // "Start/end of the line" for the arrow keys means the first/last
+        // VISUAL line of the block (a wrapped line ends before its text
+        // does): compare the caret's edge with the block content's edge.
+        const visual = editor as unknown as Parameters<typeof onEdgeVisualLine>[0]
+        const atLineEnd =
+          $from.parentOffset === $from.parent.content.size ||
+          (e.key === 'ArrowDown' && onEdgeVisualLine(visual, 'end'))
+        const atLineStart = atStart || (e.key === 'ArrowUp' && onEdgeVisualLine(visual, 'start'))
+        if (
+          e.key === 'Backspace' &&
+          atStart &&
+          handleQaEmptyQuestionBackspace(editor as unknown as QaEditorLike)
+        ) {
+          e.preventDefault()
+          return
+        }
+        if (
+          handleQaDividerKey(
+            editor as unknown as QaEditorLike,
+            e.key,
+            e.key === 'ArrowUp' ? atLineStart : atStart,
+            atLineEnd
+          )
+        ) {
+          e.preventDefault()
+          return
+        }
+      }
       const current = editor.getTextCursorPosition().block
-      if (current.type !== 'callout') return
+      // Callouts and Q&A cards share the nesting behavior below.
+      if (current.type !== 'callout' && current.type !== 'qa') return
 
       // (a) Block-type shortcuts: drop a fresh child and move the caret into
       // it, so the default shortcut converts that child.
@@ -348,9 +403,9 @@ function BodyEditor({
     return () => el.removeEventListener('keydown', onKeyDown, true)
   }, [editor])
 
-  // The `/` menu: BlockNote's defaults plus the callout block. The callout is
-  // spliced in right after the defaults' own "Advanced" items — group
-  // headings render per contiguous run, so appending it at the end would
+  // The `/` menu: BlockNote's defaults plus the callout and Q&A blocks. They
+  // are spliced in right after the defaults' own "Advanced" items — group
+  // headings render per contiguous run, so appending them at the end would
   // produce a second, duplicate "Advanced" heading. Each item also gets a
   // gray syntax hint (its markdown trigger) shown on the right edge.
   const SYNTAX_BADGES: Array<[RegExp, string]> = [
@@ -368,29 +423,29 @@ function BodyEditor({
   ]
   const slashItems = (() => {
     const defaults = getDefaultReactSlashMenuItems(editor)
-    const callout = calloutSlashMenuItem(editor)
+    const custom = [calloutSlashMenuItem(editor), qaSlashMenuItem(editor)]
     const lastAdvanced = defaults.reduce(
       (last, item, index) => (item.group === 'Advanced' ? index : last),
       -1
     )
     const items =
       lastAdvanced === -1
-        ? [...defaults, callout]
-        : [...defaults.slice(0, lastAdvanced + 1), callout, ...defaults.slice(lastAdvanced + 1)]
+        ? [...defaults, ...custom]
+        : [...defaults.slice(0, lastAdvanced + 1), ...custom, ...defaults.slice(lastAdvanced + 1)]
     return items.map((item) => {
       const badge = SYNTAX_BADGES.find(([pattern]) => pattern.test(item.title.toLowerCase()))?.[1]
       const withBadge = badge === undefined ? item : { ...item, badge }
       // Notion behavior: a block inserted while the caret is in a callout's
-      // own body becomes the callout's FIRST CHILD, not a sibling outside
+      // or Q&A card's own body becomes its FIRST CHILD, not a sibling outside
       // it. The suggestion menu deletes the `/query` text before invoking
       // onItemClick, so it is safe to move the caret into a fresh child
       // here — the original handler then converts that empty paragraph
-      // into the chosen block type, inside the callout.
+      // into the chosen block type, inside the card.
       return {
         ...withBadge,
         onItemClick: () => {
           const current = editor.getTextCursorPosition().block
-          if (current.type === 'callout') {
+          if (current.type === 'callout' || current.type === 'qa') {
             const inserted = editor.insertBlocks([{ type: 'paragraph' }], current, 'first-child')
             if (inserted.length > 0) editor.setTextCursorPosition(inserted[0], 'end')
           }

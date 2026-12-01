@@ -163,17 +163,10 @@ input.callout-title-inner:focus {
 /* Nested blocks inside a callout sit flush with the body — like lines of
    the same block, not an indented outline. Only the first nesting level is
    flattened; deeper nesting (e.g. a list inside a nested block) keeps the
-   usual 24px indent and guide line. */
+   usual 24px indent. (Indent guide lines are disabled editor-wide in
+   main.css.) */
 .callout-body > [data-node-view-content-react] > .bn-block-group {
   margin-left: 0 !important;
-}
-
-/* Kills the indent-guide line (@blocknote/react draws it as a ::before
-   border on nested blocks). `display: none` + `!important` so it wins
-   against the library's higher-specificity border rule regardless of
-   stylesheet injection order. */
-.callout-body > [data-node-view-content-react] > .bn-block-group > .bn-block-outer::before {
-  display: none !important;
 }
 
 /* Gray hint shown while the callout body is empty — including while the
