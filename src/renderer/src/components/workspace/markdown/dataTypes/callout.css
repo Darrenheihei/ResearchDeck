@@ -40,13 +40,155 @@
   user-select: none;
 }
 
+/* The transform below makes the title its own stacking context, so the
+   picker panel's z-index is scoped inside it. While a picker is open,
+   elevate the whole title so the panel paints above any content that
+   follows it in the DOM (e.g. the next callout's title chip). Only one
+   picker can be open at a time, so the elevation never ties. */
+.callout-title.picker-open {
+  z-index: 40;
+}
+
 .callout-icon {
   height: 14px;
   width: 14px;
 }
 
-.callout-content {
+/* The icon is a button that opens the type picker. */
+.callout-title-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 1px;
+  border: none;
+  border-radius: 4px;
+  background: none;
+  color: inherit;
+  cursor: pointer;
+}
+
+.callout-title-icon:hover {
+  background-color: color-mix(in srgb, var(--callout-color) 16%, transparent);
+}
+
+/* Dropdown listing every callout type; picking one rewrites the block's
+   `variant` prop (icon + color + markdown type all follow). */
+.callout-icon-picker {
+  position: absolute;
+  top: calc(100% + 8px);
+  left: 0;
+  z-index: 30;
+  display: flex;
+  flex-direction: column;
+  min-width: 132px;
+  max-height: 248px;
+  overflow-y: auto;
+  padding: 4px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background-color: var(--color-surface);
+  box-shadow: 0 4px 16px rgb(0 0 0 / 15%);
+}
+
+.callout-icon-picker button {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 4px 8px;
+  border: none;
+  border-radius: 6px;
+  background: none;
+  color: var(--ink);
+  font-size: 12px;
+  line-height: 1.5;
+  text-align: left;
+  cursor: pointer;
+}
+
+.callout-icon-picker button:hover {
+  background-color: color-mix(in srgb, var(--ink) 8%, transparent);
+}
+
+.callout-icon-picker button.active {
+  color: var(--callout-color);
+  background-color: color-mix(in srgb, var(--callout-color) 12%, transparent);
+}
+
+/* The title is an <input> (a separate editing host, invisible to
+   ProseMirror's selection tracking). Inherit the chip font, hide the
+   native chrome, and show a soft same-hue underline while editing. */
+input.callout-title-inner {
+  border: none;
+  background: transparent;
+  padding: 0;
+  margin: 0;
+  color: inherit;
+  font: inherit;
+  min-width: 14px;
+  max-width: 16rem;
+  cursor: text;
+  outline: none;
+  border-radius: 0;
+}
+
+input.callout-title-inner:focus {
+  box-shadow: 0 1px 0 0 color-mix(in srgb, var(--callout-color) 45%, transparent);
+}
+
+/* The callout's own header + body area spans the full card width (it is a
+   flex child of BlockNote's block wrapper and would otherwise shrink to
+   fit its content). */
+.callout-inner {
+  flex: 1 1 auto;
+  width: 100%;
+  min-width: 0;
+}
+
+.callout-content-wrap {
+  position: relative;
   margin-top: 2px;
+  /* Keeps an empty callout body clickable: without height, clicks land on
+     the card background where ProseMirror cannot place a caret. */
+  min-height: 1.5em;
+  flex: 1 1 auto;
+  width: 100%;
+  min-width: 0;
+}
+
+.callout-content {
+  width: 100%;
+  min-height: 1.5em;
+}
+
+/* Nested blocks inside a callout sit flush with the body — like lines of
+   the same block, not an indented outline. Only the first nesting level is
+   flattened; deeper nesting (e.g. a list inside a nested block) keeps the
+   usual 24px indent and guide line. */
+.callout-body > [data-node-view-content-react] > .bn-block-group {
+  margin-left: 0 !important;
+}
+
+/* Kills the indent-guide line (@blocknote/react draws it as a ::before
+   border on nested blocks). `display: none` + `!important` so it wins
+   against the library's higher-specificity border rule regardless of
+   stylesheet injection order. */
+.callout-body > [data-node-view-content-react] > .bn-block-group > .bn-block-outer::before {
+  display: none !important;
+}
+
+/* Gray hint shown while the callout body is empty — including while the
+   body is focused, so the caret visibly blinks at the start of the hint.
+   Pinned to the line start with the inherited line-height, it sits exactly
+   on the caret line; pointer-events off lets clicks reach the editor. */
+.callout-placeholder {
+  position: absolute;
+  left: 0;
+  top: 0;
+  line-height: inherit;
+  color: var(--ink-soft);
+  pointer-events: none;
+  user-select: none;
+  white-space: nowrap;
 }
 
 .callout-content > :first-child {

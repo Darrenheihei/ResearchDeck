@@ -416,7 +416,7 @@ body {
   padding: 1px 4px;
   border: none;
   border-bottom: 1px solid transparent;
-  border-radius: 3px;
+  border-radius: 0;
   background: none;
   color: var(--ink);
   font: inherit;
@@ -863,6 +863,82 @@ textarea.md-property-input {
 
 .md-wysiwyg-body .bn-editor {
   padding: 4px 15px;
+}
+
+/* Callout blocks stretch across the entire content width (they are flex
+   children inside BlockNote's `.bn-block-content` and would otherwise
+   size to fit their text). */
+/* No slide/grow animation when blocks are inserted or removed: BlockNote
+   animates block margins and its :before spacer via the transitions below. */
+.md-wysiwyg-body .bn-block-outer,
+.md-wysiwyg-body .bn-block-content,
+.md-wysiwyg-body .bn-block-content:before,
+.md-wysiwyg-body .bn-block-outer:before,
+.md-wysiwyg-body .bn-block-group .bn-block-group .bn-block-outer:before {
+  transition: none !important;
+  animation: none !important;
+}
+
+/* Slash menu rows: one line each — icon, block name, and the markdown
+   syntax in gray on the right edge. The per-item explanation text is hidden.
+   Vertical spacing is tightened: BlockNote's own stylesheet sets a uniform
+   ~47px min-height per full-size row and pads the icon into a 8px box, both
+   of which need !important to beat (its CSS is injected at runtime). */
+.bn-suggestion-menu {
+  gap: 1px !important;
+  min-width: 480px !important;
+}
+
+.bn-suggestion-menu .bn-suggestion-menu-item {
+  align-items: center;
+  padding: 1px 8px !important;
+  min-height: 0 !important;
+  height: auto !important;
+  line-height: 1.4 !important;
+}
+
+.bn-suggestion-menu .bn-mt-suggestion-menu-item-body {
+  flex-direction: row !important;
+  align-items: baseline;
+  gap: 8px;
+  flex: 1 1 auto;
+  min-width: 0;
+  padding-right: 8px;
+}
+
+.bn-suggestion-menu .bn-mt-suggestion-menu-item-title {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  margin: 5px;
+}
+
+.bn-suggestion-menu .bn-mt-suggestion-menu-item-subtitle {
+  display: none !important;
+}
+
+.bn-suggestion-menu .bn-mt-suggestion-menu-item-section[data-position='right'] {
+  margin-left: auto;
+  color: var(--ink-soft, #8a8f98);
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 12px;
+  white-space: nowrap;
+}
+
+.bn-suggestion-menu .bn-mt-suggestion-menu-item-section[data-position='left'] {
+  padding: 2px 4px !important;
+  background-color: transparent !important;
+}
+
+.bn-suggestion-menu .bn-mt-suggestion-menu-item-section[data-position='left'] svg {
+  width: 16px;
+  height: 16px;
+}
+
+.md-wysiwyg-body .callout {
+  flex: 1 1 auto;
+  width: 100%;
+  min-width: 0;
 }
 
 .md-pdf-preview-pages {

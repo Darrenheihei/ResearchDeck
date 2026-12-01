@@ -3,9 +3,19 @@ import { useCallback, useEffect, useRef, useState } from 'react'
 import * as pdfjsLib from 'pdfjs-dist'
 import type { PDFDocumentLoadingTask, PDFDocumentProxy } from 'pdfjs-dist'
 import workerUrl from 'pdfjs-dist/build/pdf.worker.min.mjs?url'
-import { useCreateBlockNote } from '@blocknote/react'
+import {
+  getDefaultReactSlashMenuItems,
+  SuggestionMenuController,
+  useCreateBlockNote
+} from '@blocknote/react'
 import { BlockNoteView } from '@blocknote/mantine'
 import '@blocknote/mantine/style.css'
+import {
+  calloutSlashMenuItem,
+  bodySchema,
+  calloutsToMarkdown,
+  parseCalloutsFromMarkdown
+} from './markdown/CalloutBlock'
 import { setMarkdownHost } from './markdown/host'
 import { useVault } from '../../state/VaultContext'
 import { parseFrontmatter } from './markdown/frontmatter'
@@ -218,7 +228,7 @@ function BodyEditor({
   // Freeze the initial markdown at mount so parent re-renders (e.g. after a
   // property commit) never reset the editor mid-typing.
   const [initialOnce] = useState(initial)
-  const editor = useCreateBlockNote({}, [initialOnce, relPath])
+  const editor = useCreateBlockNote({ schema: bodySchema }, [initialOnce, relPath])
   const saveTimerRef = useRef<number | null>(null)
   const dirtyRef = useRef(false)
 
@@ -226,7 +236,7 @@ function BodyEditor({
     if (!dirtyRef.current) return
     dirtyRef.current = false
     try {
-      const markdown = editor.blocksToMarkdownLossy(editor.document)
+      const markdown = await calloutsToMarkdown(editor)
       const ok = await updateBody(vaultId, relPath, `${markdown}\n`)
       if (!ok) console.error('[viewer] Failed to save the note body.')
     } catch (err) {
@@ -244,13 +254,18 @@ function BodyEditor({
     }, 600)
   }
 
-  // Load the markdown body into blocks once the editor exists.
+  // Load the markdown body into blocks once the editor exists, promoting
+  // `> [!type]` quotes into callout blocks.
   useEffect(() => {
     if (editor === undefined) return
     try {
-      const blocks = editor.tryParseMarkdownToBlocks(initialOnce)
+      if (initialOnce.trim() === '') return
+      const blocks = parseCalloutsFromMarkdown(editor, initialOnce)
       if (blocks.length === 0) return
-      editor.replaceBlocks(editor.document, blocks)
+      editor.replaceBlocks(
+        editor.document,
+        blocks as unknown as Parameters<typeof editor.replaceBlocks>[1]
+      )
     } catch (err) {
       console.error('[viewer] Failed to load the note body:', err)
     }
@@ -264,23 +279,153 @@ function BodyEditor({
         saveTimerRef.current = null
       }
       if (!dirtyRef.current) return
-      const markdown = editor.blocksToMarkdownLossy(editor.document)
-      void updateBody(vaultId, relPath, `${markdown}\n`)
+      void (async (): Promise<void> => {
+        const markdown = await calloutsToMarkdown(editor)
+        void updateBody(vaultId, relPath, `${markdown}\n`)
+      })()
     },
     [editor, vaultId, relPath]
   )
 
   const theme = document.documentElement.classList.contains('dark') ? 'dark' : 'light'
 
+  // Two default behaviors would convert an empty CALLOUT itself when the
+  // caret is in its body: block-type keyboard shortcuts (⌘⇧7, ⌘⌥C, ...) and
+  // markdown list input rules (typing "1. ", "- ", "[ ] "). A capture-phase
+  // keydown on the editor wrapper runs before the editor's own handlers and
+  // routes both into a nested child instead — Notion-style nesting.
+  const wrapperRef = useRef<HTMLDivElement | null>(null)
+  useEffect(() => {
+    const el = wrapperRef.current
+    if (el === null) return
+    const onKeyDown = (e: KeyboardEvent): void => {
+      const current = editor.getTextCursorPosition().block
+      if (current.type !== 'callout') return
+
+      // (a) Block-type shortcuts: drop a fresh child and move the caret into
+      // it, so the default shortcut converts that child.
+      const key = e.key.toLowerCase()
+      const isBlockShortcut =
+        (e.metaKey || e.ctrlKey) &&
+        ((e.altKey && ['0', '1', '2', '3', 'c'].includes(key)) ||
+          (e.shiftKey && ['6', '7', '8', '9'].includes(key)))
+      if (isBlockShortcut) {
+        const inserted = editor.insertBlocks([{ type: 'paragraph' }], current, 'first-child')
+        if (inserted.length > 0) editor.setTextCursorPosition(inserted[0], 'end')
+        return
+      }
+
+      // (b) List input rules typed in the body: "1. ", "- ", "[ ] " followed
+      // by space. The default input rule would convert the callout itself;
+      // instead the marker is consumed and a list item becomes the callout's
+      // first child, with the caret inside it.
+      if (e.key === ' ' && !e.metaKey && !e.ctrlKey && !e.altKey && !e.shiftKey) {
+        const bodyText = (current.content ?? [])
+          .map((item) => (item as { text?: string }).text ?? '')
+          .join('')
+        const trimmed = bodyText.trim()
+        const isNumbered = /^\d+\.$/.test(trimmed)
+        const isBullet = /^[-*+]$/.test(trimmed)
+        const isCheck = /^\[ ?\]$/.test(trimmed)
+        if (isNumbered || isBullet || isCheck) {
+          e.preventDefault()
+          const listType = isNumbered
+            ? 'numberedListItem'
+            : isCheck
+              ? 'checkListItem'
+              : 'bulletListItem'
+          editor.updateBlock(current, { content: [] })
+          const inserted = editor.insertBlocks(
+            [{ type: listType, content: [] }],
+            current,
+            'first-child'
+          )
+          if (inserted.length > 0) editor.setTextCursorPosition(inserted[0], 'end')
+        }
+      }
+    }
+    el.addEventListener('keydown', onKeyDown, true)
+    return () => el.removeEventListener('keydown', onKeyDown, true)
+  }, [editor])
+
+  // The `/` menu: BlockNote's defaults plus the callout block. The callout is
+  // spliced in right after the defaults' own "Advanced" items — group
+  // headings render per contiguous run, so appending it at the end would
+  // produce a second, duplicate "Advanced" heading. Each item also gets a
+  // gray syntax hint (its markdown trigger) shown on the right edge.
+  const SYNTAX_BADGES: Array<[RegExp, string]> = [
+    [/^heading 1$/, '#'],
+    [/^heading 2$/, '##'],
+    [/^heading 3$/, '###'],
+    [/^bullet list$/, '-'],
+    [/^numbered list$/, '1.'],
+    [/^check ?list$|^to-?do list$/, '[ ]'],
+    [/^toggle list$/, '»'],
+    [/^quote$/, '>'],
+    [/^code block$/, '```'],
+    [/^divider$/, '---'],
+    [/^callout$/, '> [!note]']
+  ]
+  const slashItems = (() => {
+    const defaults = getDefaultReactSlashMenuItems(editor)
+    const callout = calloutSlashMenuItem(editor)
+    const lastAdvanced = defaults.reduce(
+      (last, item, index) => (item.group === 'Advanced' ? index : last),
+      -1
+    )
+    const items =
+      lastAdvanced === -1
+        ? [...defaults, callout]
+        : [...defaults.slice(0, lastAdvanced + 1), callout, ...defaults.slice(lastAdvanced + 1)]
+    return items.map((item) => {
+      const badge = SYNTAX_BADGES.find(([pattern]) => pattern.test(item.title.toLowerCase()))?.[1]
+      const withBadge = badge === undefined ? item : { ...item, badge }
+      // Notion behavior: a block inserted while the caret is in a callout's
+      // own body becomes the callout's FIRST CHILD, not a sibling outside
+      // it. The suggestion menu deletes the `/query` text before invoking
+      // onItemClick, so it is safe to move the caret into a fresh child
+      // here — the original handler then converts that empty paragraph
+      // into the chosen block type, inside the callout.
+      return {
+        ...withBadge,
+        onItemClick: () => {
+          const current = editor.getTextCursorPosition().block
+          if (current.type === 'callout') {
+            const inserted = editor.insertBlocks([{ type: 'paragraph' }], current, 'first-child')
+            if (inserted.length > 0) editor.setTextCursorPosition(inserted[0], 'end')
+          }
+          withBadge.onItemClick()
+        }
+      }
+    })
+  })()
+
   return (
-    <div className="md-wysiwyg-body">
+    <div ref={wrapperRef} className="md-wysiwyg-body">
       <BlockNoteView
         editor={editor}
         theme={theme}
+        slashMenu={false}
         onChange={() => {
           scheduleSave()
         }}
-      />
+      >
+        <SuggestionMenuController
+          triggerCharacter="/"
+          getItems={async (query) => {
+            // The controller hands us the raw query and expects us to
+            // narrow the list: match title, aliases and subtext.
+            const q = query.trim().toLowerCase()
+            if (q === '') return slashItems
+            return slashItems.filter(
+              (item) =>
+                item.title.toLowerCase().includes(q) ||
+                (item.aliases?.some((alias) => alias.toLowerCase().includes(q)) ?? false) ||
+                (item.subtext?.toLowerCase().includes(q) ?? false)
+            )
+          }}
+        />
+      </BlockNoteView>
     </div>
   )
 }

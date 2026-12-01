@@ -31,7 +31,7 @@ interface CalloutPayload {
 const CALLOUT_MARKER_RE = /^\[!([A-Za-z-]+)\]([+-]?)\s*/
 
 /** Obsidian's default palette, keyed by callout type (incl. aliases). */
-const CALLOUT_COLORS: Record<string, string> = {
+export const CALLOUT_COLORS: Record<string, string> = {
   note: '#448aff',
   abstract: '#00b8d4',
   summary: '#00b8d4',
@@ -62,7 +62,7 @@ const CALLOUT_COLORS: Record<string, string> = {
 }
 
 /** Obsidian's default icons, keyed by callout type (incl. aliases). */
-const CALLOUT_ICONS: Record<string, LucideIcon> = {
+export const CALLOUT_ICONS: Record<string, LucideIcon> = {
   note: Pencil,
   abstract: ClipboardList,
   summary: ClipboardList,
@@ -93,7 +93,7 @@ const CALLOUT_ICONS: Record<string, LucideIcon> = {
 }
 
 /** Obsidian's default titles, keyed by callout type (incl. aliases). */
-const CALLOUT_TITLES: Record<string, string> = {
+export const CALLOUT_TITLES: Record<string, string> = {
   note: 'Note',
   abstract: 'Abstract',
   summary: 'Summary',
