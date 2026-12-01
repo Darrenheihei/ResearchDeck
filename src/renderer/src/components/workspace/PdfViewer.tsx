@@ -46,6 +46,15 @@ function rescaleTextLayer(wrapper: HTMLDivElement, displayWidth: number): void {
   textDiv.style.transform = ratio === 1 ? 'none' : `scale(${ratio})`
 }
 
+/**
+ * A pdf.js line-end marker: the `<br role="presentation">` the text layer
+ * appends after an item flagged `hasEOL`. The viewer's own paragraph markers
+ * carry `data-para-break` and are not line ends for search purposes.
+ */
+function isLineBreak(node: Node | null): node is HTMLBRElement {
+  return node instanceof HTMLBRElement && node.dataset.paraBreak === undefined
+}
+
 /** Standalone page-number text, optionally decorated ("12", "- 3 -", "xiv"). */
 const PAGE_NUMBER_RE = /^(?:[-–—·•\s])*(?:\d{1,4}|[ivxlcdm]{1,7})(?:[-–—·•\s])*$/i
 
@@ -112,6 +121,13 @@ interface PageText {
  * uses getTextContent (stable, dedup-free counts). Also reports the built
  * text layer's span/char stats so the painter only maps offsets onto layers
  * that are consistent with the extraction.
+ *
+ * Line ends are word boundaries: a PDF's text content carries no whitespace
+ * there, so the last word of a line would fuse with the first word of the next
+ * ("deep" + "learning") and a phrase split across the line break could never
+ * match. pdf.js flags the last item of a line (`hasEOL`) and marks the same
+ * place in the text layer with a `<br>` (`isLineBreak`), so a separator is
+ * added here after such items and counted there — offsets stay in sync.
  */
 async function extractPageText(
   scroller: HTMLDivElement | null,
@@ -125,6 +141,9 @@ async function extractPageText(
     if (!('str' in item)) continue
     raw += item.str
     if (item.str !== '') nonEmpty++
+    // Only after some text: a leading marker has no span before it in the
+    // layer, so the offsets of both sides still agree.
+    if (item.hasEOL && raw !== '') raw += ' '
   }
   const { norm, map } = normalizeForSearch(raw)
   const text: PageText = { page, raw, norm, map, rawLen: raw.length }
@@ -136,6 +155,7 @@ async function extractPageText(
     for (const span of layer.querySelectorAll('span')) {
       domSpanCount++
       domTextLen += span.textContent?.length ?? 0
+      if (isLineBreak(span.nextElementSibling)) domTextLen++
     }
   }
   const aligned = domSpanCount === nonEmpty && domTextLen === raw.length
@@ -350,6 +370,138 @@ function buildSelectionText(sel: Selection, scroller: HTMLDivElement): string | 
   return out.trim() || null
 }
 
+interface Box {
+  left: number
+  top: number
+  right: number
+  bottom: number
+}
+
+/**
+ * Rects → highlight strips that never overlap.
+ *
+ * The rects cover each line's font content box (ascent + descent of the
+ * fallback font), which is taller than a PDF's line pitch, so neighbouring
+ * lines overlap and a translucent highlight doubles into darker bands. Rects
+ * are grouped into visual lines (a vertical overlap of at least half the
+ * shorter rect, or a centre inside the line), each line's runs are merged
+ * horizontally when separated by at most `spaceSlack` times the line height
+ * (the default, 0.3, is a space, so a column gutter stays a gap; search passes
+ * 0 to keep distinct matches apart), and consecutive lines whose boxes overlap
+ * are split at the midpoint — the strips abut exactly: no gap, no
+ * double-painted overlap.
+ */
+function selectionStrips(rects: Box[], spaceSlack = 0.3): Box[] {
+  const sorted = [...rects].sort((a, b) => a.top - b.top || a.left - b.left)
+  const lines: Array<{ top: number; bottom: number; runs: Box[] }> = []
+  for (const rect of sorted) {
+    const line = lines[lines.length - 1]
+    if (line) {
+      const overlap = Math.min(line.bottom, rect.bottom) - Math.max(line.top, rect.top)
+      const shorter = Math.min(line.bottom - line.top, rect.bottom - rect.top)
+      const centre = (rect.top + rect.bottom) / 2
+      if (overlap >= 0.5 * shorter || (centre >= line.top && centre <= line.bottom)) {
+        line.runs.push(rect)
+        line.top = Math.min(line.top, rect.top)
+        line.bottom = Math.max(line.bottom, rect.bottom)
+        continue
+      }
+    }
+    lines.push({ top: rect.top, bottom: rect.bottom, runs: [rect] })
+  }
+  // Split overlapping neighbours at their midpoint. Uses the previous line's
+  // already-adjusted bottom, so a run of tight lines shares the overlap evenly
+  // and every strip ends up one line pitch tall.
+  for (let i = 1; i < lines.length; i += 1) {
+    const prev = lines[i - 1]
+    const line = lines[i]
+    if (line.top < prev.bottom) {
+      const mid = (prev.bottom + line.top) / 2
+      prev.bottom = mid
+      line.top = mid
+    }
+  }
+  const strips: Box[] = []
+  for (const line of lines) {
+    if (line.bottom - line.top < 0.5) continue
+    const slack = Math.max(spaceSlack > 0 ? 1 : 0, spaceSlack * (line.bottom - line.top))
+    const runs = [...line.runs].sort((a, b) => a.left - b.left)
+    const merged: Box[] = []
+    for (const run of runs) {
+      const last = merged[merged.length - 1]
+      if (last && run.left <= last.right + slack) last.right = Math.max(last.right, run.right)
+      else merged.push({ left: run.left, right: run.right, top: line.top, bottom: line.bottom })
+    }
+    strips.push(...merged)
+  }
+  return strips
+}
+
+/** Split strips that overlap both horizontally and vertically at their
+ * midpoint — the same rule `selectionStrips` applies within one set, here
+ * across sets (e.g. two search matches on adjacent lines). In place. */
+function splitOverlaps<T extends Box>(strips: T[]): void {
+  const sorted = [...strips].sort((a, b) => a.top - b.top)
+  for (let i = 1; i < sorted.length; i += 1) {
+    const cur = sorted[i]
+    for (let j = 0; j < i; j += 1) {
+      const prev = sorted[j]
+      const across = Math.min(prev.right, cur.right) - Math.max(prev.left, cur.left)
+      if (across <= 0 || cur.top >= prev.bottom) continue
+      const mid = (prev.bottom + cur.top) / 2
+      prev.bottom = mid
+      cur.top = mid
+    }
+  }
+}
+
+/**
+ * Highlight boxes for the part of `range` inside `span`, relative to `origin`.
+ * Horizontal extents come from the range's client rects (the exact substring);
+ * vertical extents from the span's layout box — pdf.js places that box on the
+ * PDF glyph box (top = baseline − ascent·font height, one font height tall),
+ * whereas the client rects cover the fallback font's content box, which is
+ * taller and spills into the neighbouring lines.
+ */
+function coveredBoxes(range: Range, span: HTMLElement, origin: DOMRect): Box[] {
+  const spanRect = span.getBoundingClientRect()
+  const top = spanRect.top - origin.top
+  const bottom = spanRect.bottom - origin.top
+  const boxes: Box[] = []
+  for (const rect of range.getClientRects()) {
+    if (rect.width <= 0) continue
+    boxes.push({ left: rect.left - origin.left, right: rect.right - origin.left, top, bottom })
+  }
+  return boxes
+}
+
+/** First offset of `node` at or after the range start (binary search over
+ * `comparePoint`, whose result is monotonic along a text node). */
+function coveredStart(range: Range, node: Text): number {
+  if (range.comparePoint(node, 0) !== -1) return 0
+  let lo = 0
+  let hi = node.length
+  while (lo < hi) {
+    const mid = (lo + hi) >> 1
+    if (range.comparePoint(node, mid) === -1) lo = mid + 1
+    else hi = mid
+  }
+  return lo
+}
+
+/** Last offset of `node` at or before the range end. */
+function coveredEnd(range: Range, node: Text): number {
+  if (range.comparePoint(node, node.length) !== 1) return node.length
+  let lo = 0
+  let hi = node.length
+  while (lo < hi) {
+    const mid = (lo + hi + 1) >> 1
+    if (range.comparePoint(node, mid) === 1) hi = mid - 1
+    else lo = mid
+  }
+  return lo
+}
+
 interface LinkInfo {
   url?: string
   dest?: unknown
@@ -395,6 +547,7 @@ function PdfBody({ vaultId, relPath }: { vaultId: string; relPath: string }): Re
   const matchesRef = useRef<SearchMatch[]>([])
   const activeMatchRef = useRef(-1)
   const applySearchRef = useRef<() => void>(() => {})
+  const paintSelectionRef = useRef<() => void>(() => {})
   const pageAlignedRef = useRef(new Map<number, boolean>())
   const healAtRef = useRef(0)
   const [backTarget, setBackTarget] = useState<{ page: number; forward: boolean } | null>(null)
@@ -520,6 +673,7 @@ function PdfBody({ vaultId, relPath }: { vaultId: string; relPath: string }): Re
         wrapper.style.width = `${displayWidth}px`
         rescaleTextLayer(wrapper, displayWidth)
       })
+      paintSelectionRef.current()
     }
 
     // Rebuilds the selectable text layer for a page at CSS-pixel scale.
@@ -849,6 +1003,9 @@ function PdfBody({ vaultId, relPath }: { vaultId: string; relPath: string }): Re
       wrapper.style.width = `${displayWidth}px`
       rescaleTextLayer(wrapper, displayWidth)
     })
+    // The selection overlays live in page coordinates; re-measure them against
+    // the rescaled text layer.
+    paintSelectionRef.current()
     const timer = setTimeout(() => pagesRenderRef.current?.(), 140)
     return () => clearTimeout(timer)
   }, [zoom, doc])
@@ -905,25 +1062,25 @@ function PdfBody({ vaultId, relPath }: { vaultId: string; relPath: string }): Re
     []
   )
 
-  // Maps the stored raw match ranges onto the built text-layer DOM and
-  // registers them as CSS custom highlights — positioning is pixel-accurate
-  // because the browser paints the ranges over the real text runs.
   // Maps the stored raw match ranges onto the built text-layer DOM (exact
-  // DOM Ranges), then paints them as absolutely-positioned overlays using
-  // the ranges' client rects — pixel-accurate at the current zoom, and
-  // re-applied whenever zoom/rebuild refreshes the text layers.
+  // DOM Ranges), then paints them as absolutely-positioned overlays —
+  // pixel-accurate at the current zoom, and re-applied whenever zoom/rebuild
+  // refreshes the text layers. Each match's boxes go through
+  // `selectionStrips`: grouped into lines and split where neighbouring lines
+  // overlap, so a highlight hugs the matched text on its own line (never a
+  // block spanning two lines) and never double-paints; a final pass applies
+  // the same split across matches on adjacent lines. The active match is
+  // appended last so it paints on top.
   const applySearchHighlights = useCallback((): void => {
     const scroller = scrollerRef.current
     scroller?.querySelectorAll('.search-highlight').forEach((el) => el.remove())
     if (!scroller || !matchesRef.current.length) return
     let needsRebuild = false
-    const perWrapper = new Map<
-      HTMLDivElement,
-      { left: number; top: number; right: number; bottom: number; active: boolean }[]
-    >()
+    const perWrapper = new Map<HTMLDivElement, Array<Box & { active: boolean }>>()
     for (let idx = 0; idx < matchesRef.current.length; idx++) {
       const match = matchesRef.current[idx]
       match.dom = []
+      const active = idx === activeMatchRef.current
       for (const piece of match.pieces) {
         const aligned = pageAlignedRef.current.get(piece.page)
         const wrapper = scroller.querySelector<HTMLDivElement>(
@@ -939,66 +1096,39 @@ function PdfBody({ vaultId, relPath }: { vaultId: string; relPath: string }): Re
           continue
         }
         const wrapRect = wrapper.getBoundingClientRect()
+        const boxes: Box[] = []
         let acc = 0
         for (const span of layer.querySelectorAll('span')) {
           const node = span.firstChild
           if (!(node instanceof Text)) continue
-          const len = span.textContent?.length ?? 0
+          const len = node.length
           const segStart = acc
           acc += len
+          // Step over the extraction's line-end separator (see extractPageText).
+          if (isLineBreak(span.nextElementSibling)) acc += 1
           if (segStart + len <= piece.start || segStart >= piece.end) continue
           const range = new Range()
           range.setStart(node, Math.max(0, piece.start - segStart))
           range.setEnd(node, Math.min(piece.end - segStart, len))
           match.dom.push(range)
-          const active = idx === activeMatchRef.current
-          for (const rect of range.getClientRects()) {
-            if (rect.width <= 0 || rect.height <= 0) continue
-            const arr = perWrapper.get(wrapper) ?? []
-            arr.push({
-              left: rect.left - wrapRect.left,
-              top: rect.top - wrapRect.top,
-              right: rect.right - wrapRect.left,
-              bottom: rect.bottom - wrapRect.top,
-              active
-            })
-            perWrapper.set(wrapper, arr)
-          }
+          boxes.push(...coveredBoxes(range, span, wrapRect))
         }
+        const strips = perWrapper.get(wrapper) ?? []
+        strips.push(...selectionStrips(boxes, 0).map((strip) => ({ ...strip, active })))
+        perWrapper.set(wrapper, strips)
       }
     }
-    // Merge touching/overlapping boxes into single unified boxes — the
-    // overlays are semi-transparent, so stacked boxes would read as a darker
-    // "double-highlighted" region. Matches on one line merge into one strip;
-    // superscript/raised fragments fuse with their base line.
-    for (const [wrapper, boxes] of perWrapper) {
-      boxes.sort((a, b) => a.top - b.top || a.left - b.left)
-      const merged: typeof boxes = []
-      for (const box of boxes) {
-        const last = merged[merged.length - 1]
-        if (
-          last &&
-          box.left <= last.right + 1 &&
-          box.right + 1 >= last.left &&
-          box.top <= last.bottom + 1 &&
-          box.bottom + 1 >= last.top
-        ) {
-          last.left = Math.min(last.left, box.left)
-          last.top = Math.min(last.top, box.top)
-          last.right = Math.max(last.right, box.right)
-          last.bottom = Math.max(last.bottom, box.bottom)
-          last.active = last.active || box.active
-        } else {
-          merged.push({ ...box })
-        }
-      }
-      for (const box of merged) {
+    for (const [wrapper, strips] of perWrapper) {
+      splitOverlaps(strips)
+      // The active match last, so it paints over its neighbours.
+      strips.sort((a, b) => Number(a.active) - Number(b.active))
+      for (const strip of strips) {
         const div = document.createElement('div')
-        div.className = `search-highlight${box.active ? ' search-highlight-active' : ''}`
-        div.style.left = `${box.left}px`
-        div.style.top = `${box.top}px`
-        div.style.width = `${box.right - box.left}px`
-        div.style.height = `${box.bottom - box.top}px`
+        div.className = `search-highlight${strip.active ? ' search-highlight-active' : ''}`
+        div.style.left = `${strip.left}px`
+        div.style.top = `${strip.top}px`
+        div.style.width = `${strip.right - strip.left}px`
+        div.style.height = `${strip.bottom - strip.top}px`
         wrapper.append(div)
       }
     }
@@ -1152,6 +1282,74 @@ function PdfBody({ vaultId, relPath }: { vaultId: string; relPath: string }): Re
     }
     document.addEventListener('copy', onCopy)
     return () => document.removeEventListener('copy', onCopy)
+  }, [])
+
+  // Selection highlight. The browser paints a selection over each line's font
+  // content box, which is taller than a PDF's line pitch — adjacent lines
+  // overlap and the translucent colour doubles into darker bands. The native
+  // paint is therefore hidden (`.textLayer ::selection`) and the selection is
+  // drawn here as page overlays instead, from the same geometry the search
+  // highlights use (`coveredBoxes` + `selectionStrips`): clipped per selected
+  // text-layer span. Repainted on every selection change and after
+  // zoom/rescale (the overlays live in page coordinates).
+  const paintSelection = useCallback((): void => {
+    const scroller = scrollerRef.current
+    if (!scroller) return
+    const sel = document.getSelection()
+    const range = sel !== null && sel.rangeCount > 0 && !sel.isCollapsed ? sel.getRangeAt(0) : null
+    const wrappers = scroller.querySelectorAll<HTMLDivElement>('[data-page-wrapper]')
+    for (const wrapper of wrappers) {
+      wrapper.querySelectorAll('.selection-highlight').forEach((el) => el.remove())
+    }
+    if (range === null) return
+    for (const wrapper of wrappers) {
+      const layer = wrapper.querySelector<HTMLElement>('.textLayer')
+      // Only spans inside the text layers count, so a selection reaching
+      // outside the PDF never paints onto it.
+      if (!layer || !range.intersectsNode(layer)) continue
+      const wrapRect = wrapper.getBoundingClientRect()
+      const boxes: Box[] = []
+      for (const span of layer.querySelectorAll('span')) {
+        if (!range.intersectsNode(span)) continue
+        const node = span.firstChild
+        if (!(node instanceof Text) || node.length === 0) continue
+        const start = coveredStart(range, node)
+        const end = coveredEnd(range, node)
+        if (end <= start) continue
+        const part = new Range()
+        part.setStart(node, start)
+        part.setEnd(node, end)
+        boxes.push(...coveredBoxes(part, span, wrapRect))
+      }
+      for (const strip of selectionStrips(boxes)) {
+        const div = document.createElement('div')
+        div.className = 'selection-highlight'
+        div.style.left = `${strip.left}px`
+        div.style.top = `${strip.top}px`
+        div.style.width = `${strip.right - strip.left}px`
+        div.style.height = `${strip.bottom - strip.top}px`
+        wrapper.append(div)
+      }
+    }
+  }, [])
+  paintSelectionRef.current = paintSelection
+
+  // Repaint the selection highlight on every selection change, throttled to
+  // one paint per frame (selectionchange fires continuously during a drag).
+  useEffect(() => {
+    let raf = 0
+    const schedule = (): void => {
+      if (raf !== 0) return
+      raf = requestAnimationFrame(() => {
+        raf = 0
+        paintSelectionRef.current()
+      })
+    }
+    document.addEventListener('selectionchange', schedule)
+    return () => {
+      document.removeEventListener('selectionchange', schedule)
+      if (raf !== 0) cancelAnimationFrame(raf)
+    }
   }, [])
 
   const jumpToPage = (n: number): void => {
