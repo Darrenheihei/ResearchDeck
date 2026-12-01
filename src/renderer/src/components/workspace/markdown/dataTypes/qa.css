@@ -283,7 +283,8 @@
   font-weight: 600;
   line-height: 1.4;
   letter-spacing: 0.02em;
-  color: var(--ink-soft);
+  /* The card's accent blue — the same color as the "Q1" number in the legend. */
+  color: var(--qa-color);
   user-select: none;
 }
 

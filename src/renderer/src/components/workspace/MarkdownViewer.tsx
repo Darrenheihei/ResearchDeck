@@ -17,6 +17,8 @@ import {
   calloutsToMarkdown,
   parseCalloutsFromMarkdown
 } from './markdown/CalloutBlock'
+import { BlockSideMenu } from './markdown/SideMenuOffset'
+import { EditorFormattingToolbar } from './markdown/FormattingToolbar'
 import { setMarkdownHost } from './markdown/host'
 import {
   handleQaDividerKey,
@@ -461,10 +463,18 @@ function BodyEditor({
         editor={editor}
         theme={theme}
         slashMenu={false}
+        // The formatting toolbar is rendered below with the complete set of
+        // inline formats (the default lacks inline code, clear-format and
+        // separate color buttons).
+        formattingToolbar={false}
+        // The side menu is rendered below with a heading-aware handle offset.
+        sideMenu={false}
         onChange={() => {
           scheduleSave()
         }}
       >
+        <EditorFormattingToolbar />
+        <BlockSideMenu />
         <SuggestionMenuController
           triggerCharacter="/"
           getItems={async (query) => {
@@ -768,6 +778,81 @@ function parseDdMmYyyy(text: string): string | null {
   return `${year}-${String(month).padStart(2, '0')}-${String(day).padStart(2, '0')}`
 }
 
+/** The rating scale runs 0–`RATING_MAX` in half-star steps. */
+const RATING_MAX = 5
+
+/** Snap a stored rating to the half-star scale (0 when unreadable). */
+function toRating(text: string): number {
+  const n = Number.parseFloat(text)
+  if (Number.isNaN(n)) return 0
+  return Math.min(RATING_MAX, Math.max(0, Math.round(n * 2) / 2))
+}
+
+/**
+ * The half-star a pointer event aims at inside star `n`: its left half rates
+ * `n - 0.5`, its right half `n`. Measured from the button's own box (the glyph
+ * layers are pointer-events: none).
+ */
+function ratingAt(e: React.MouseEvent<HTMLButtonElement>, n: number): number {
+  const rect = e.currentTarget.getBoundingClientRect()
+  return e.clientX - rect.left < rect.width / 2 ? n - 0.5 : n
+}
+
+/** A click's target rating. A keyboard-triggered click (`detail` 0 — the
+ * click count, which is also 0 on mousemove, so only meaningful here) has no
+ * pointer position and rates the full star. */
+function clickedRating(e: React.MouseEvent<HTMLButtonElement>, n: number): number {
+  return e.detail === 0 ? n : ratingAt(e, n)
+}
+
+/** One star: the empty glyph underneath, the filled glyph clipped over the
+ * `solid` share of its width (a half star = its left half) and the hover
+ * `ghost` share next to it — all the same ⭐ glyph, so every state is the
+ * same size. `solid` and `ghost` are 0, 0.5 or 1 (ghost ≤ 1 − solid). */
+function RatingStar({
+  n,
+  solid,
+  ghost,
+  onHover,
+  onRate
+}: {
+  n: number
+  solid: number
+  ghost: number
+  onHover: (rating: number) => void
+  onRate: (rating: number) => void
+}): React.JSX.Element {
+  const left = solid * 100
+  const right = (1 - solid - ghost) * 100
+  return (
+    <button
+      type="button"
+      className="md-rating-star"
+      title={`${n - 0.5} or ${n}`}
+      aria-label={`Rate ${n} out of 5`}
+      aria-pressed={solid === 1}
+      onMouseEnter={(e): void => onHover(ratingAt(e, n))}
+      onMouseMove={(e): void => onHover(ratingAt(e, n))}
+      onClick={(e): void => onRate(clickedRating(e, n))}
+    >
+      <span className="md-rating-star-base">⭐</span>
+      {solid > 0 && (
+        <span className="md-rating-star-layer" style={{ clipPath: `inset(0 ${100 - left}% 0 0)` }}>
+          ⭐
+        </span>
+      )}
+      {ghost > 0 && (
+        <span
+          className="md-rating-star-layer ghost"
+          style={{ clipPath: `inset(0 ${right}% 0 ${left}%)` }}
+        >
+          ⭐
+        </span>
+      )}
+    </button>
+  )
+}
+
 function RatingStars({
   value,
   pending,
@@ -780,37 +865,30 @@ function RatingStars({
   const [hover, setHover] = useState(0)
   // While hovering, the previewed rating renders as semi-transparent ghosts.
 
+  // Hover preview: the kept part stays solid (⭐); the part the hover would
+  // ADD or REMOVE renders as semi-transparent ghosts; the rest is empty (the
+  // same ⭐ glyph, desaturated) — all in half-star steps.
+  const target = hover === 0 ? value : hover
+  const kept = Math.min(target, value)
+  const max = Math.max(target, value)
+
   return (
     <div
       className={pending ? 'md-rating pending' : 'md-rating'}
       onMouseLeave={(): void => setHover(0)}
     >
-      {[1, 2, 3, 4, 5].map((n) => {
-        // Hover preview: kept stars stay solid (⭐); stars the hover would
-        // ADD or REMOVE render as semi-transparent ghosts; empty = the same
-        // ⭐ glyph, desaturated — so both are always the same size.
-        const kept = hover === 0 ? value : Math.min(hover, value)
-        const max = hover === 0 ? value : Math.max(hover, value)
-        const solid = n <= kept
-        const ghost = hover > 0 && n > kept && n <= max
-        const starClass = ghost
-          ? 'md-rating-star ghost'
-          : solid
-            ? 'md-rating-star filled'
-            : 'md-rating-star empty'
+      {Array.from({ length: RATING_MAX }, (_, index) => index + 1).map((n) => {
+        const solid = Math.min(1, Math.max(0, kept - (n - 1)))
+        const ghost = Math.min(1, Math.max(0, max - (n - 1))) - solid
         return (
-          <button
+          <RatingStar
             key={n}
-            type="button"
-            className={starClass}
-            title={String(n)}
-            aria-label={`Rate ${n} out of 5`}
-            aria-pressed={solid}
-            onMouseEnter={(): void => setHover(n)}
-            onClick={(): void => onRate(n)}
-          >
-            ⭐
-          </button>
+            n={n}
+            solid={solid}
+            ghost={ghost}
+            onHover={setHover}
+            onRate={onRate}
+          />
         )
       })}
     </div>
@@ -1012,15 +1090,15 @@ function PropertyRow({
   }
 
   // Rating fields (`Familiarity`, `Rating`) use the star widget instead of a
-  // text value — clicking a star commits, the X clears the rating.
+  // text value — clicking a star commits (its left half = n − 0.5), the X
+  // clears the rating.
   if (isRatingKey(entryKey)) {
-    const rating = Number.parseInt(serialized, 10)
     return (
       <div className="md-property md-property-rating">
         <span className="md-property-key">{entryKey}</span>
         <div className="md-property-values">
           <RatingStars
-            value={Number.isNaN(rating) ? 0 : rating}
+            value={toRating(serialized)}
             pending={pending}
             onRate={(n) => onCommit(entryKey, String(n), false)}
           />

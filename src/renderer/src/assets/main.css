@@ -557,7 +557,7 @@ textarea.md-property-input {
   background-color: var(--accent-soft);
 }
 
-/* 5-star rating widget (`Familiarity`, `Rating` fields) */
+/* 5-star rating widget (`Familiarity`, `Rating` fields), in half-star steps */
 .md-rating {
   display: inline-flex;
   align-items: center;
@@ -570,6 +570,7 @@ textarea.md-property-input {
 }
 
 .md-rating-star {
+  position: relative;
   display: inline-flex;
   align-items: center;
   justify-content: center;
@@ -583,13 +584,25 @@ textarea.md-property-input {
   line-height: 1;
 }
 
-/* Empty star: the same ⭐ glyph, desaturated — identical size to filled. */
-.md-rating-star.empty {
+/* A star is layered: the empty glyph underneath (the same ⭐, desaturated),
+   then the filled glyph clipped over the rated share of its width (a half
+   star = its left half), then the hover-preview ghost next to it. Every layer
+   is the same glyph, so all states are the same size. */
+.md-rating-star-base {
   filter: grayscale(1);
   opacity: 0.45;
 }
 
-.md-rating-star.ghost {
+.md-rating-star-layer {
+  position: absolute;
+  inset: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  pointer-events: none;
+}
+
+.md-rating-star-layer.ghost {
   opacity: 0.4;
 }
 
@@ -848,9 +861,10 @@ textarea.md-property-input {
 }
 
 /* Notion-style BlockNote body editor: transparent chrome, article
-   typography, comfortable click area below the content. The editor is
-   full-width and its inline padding matches the property box (1px border +
-   14px padding) so text edges line up with the property rows. */
+   typography, comfortable click area below the content. The editor has no
+   inline padding: text lines, full-bleed blocks (callout and Q&A cards, code
+   blocks, tables, media) and the properties box above all share the same
+   left/right edges — a text line starts where a block's border starts. */
 .md-wysiwyg-body {
   min-height: 40vh;
   cursor: text;
@@ -862,7 +876,63 @@ textarea.md-property-input {
 }
 
 .md-wysiwyg-body .bn-editor {
-  padding: 4px 15px;
+  padding: 4px 0;
+}
+
+/* Heading scale — Obsidian's default scale (a 1.125 modular ratio, in em
+   relative to the editor's base font size), set through BlockNote's per-level
+   `--level` custom property, which it consumes as `font-size: var(--level)`.
+   (BlockNote's own defaults were H1 3em, H2 2em, H3 1.3em, H4 1em, H5 .9em,
+   H6 .8em.) Adjust a level's value here; level-1 headings carry no
+   `data-level` attribute, hence the :not(). */
+.md-wysiwyg-body [data-content-type='heading']:not([data-level]) {
+  --level: 1.802em; /* H1 */
+}
+
+.md-wysiwyg-body [data-content-type='heading'][data-level='2'] {
+  --level: 1.602em; /* H2 */
+}
+
+.md-wysiwyg-body [data-content-type='heading'][data-level='3'] {
+  --level: 1.424em; /* H3 */
+}
+
+.md-wysiwyg-body [data-content-type='heading'][data-level='4'] {
+  --level: 1.266em; /* H4 */
+}
+
+.md-wysiwyg-body [data-content-type='heading'][data-level='5'] {
+  --level: 1.125em; /* H5 */
+}
+
+.md-wysiwyg-body [data-content-type='heading'][data-level='6'] {
+  --level: 1em; /* H6 */
+}
+
+/* Horizontal rules (`---`): a thicker gray line, Obsidian style (Obsidian
+   draws a 2px rule in its border color; BlockNote's default is 1px). */
+.md-wysiwyg-body [data-content-type='divider'] > hr {
+  border: none;
+  border-top: 2px solid var(--line);
+}
+
+/* Unordered-list bullets. BlockNote draws the marker as a text glyph ("•",
+   "◦", "▪︎" by nesting level) in a ::before at the body font size, which
+   renders as a tiny ~4px dot. Scale the glyph up to a Notion/Obsidian-sized
+   dot. `line-height: 1em` resolves against the *scaled* font-size, so the
+   pseudo-element's line box stays at the row's 1.5em and the list item's
+   height and text alignment are unchanged. Adjust the 1.5 factor to taste. */
+.md-wysiwyg-body .bn-block-content[data-content-type='bulletListItem']::before {
+  font-size: 1.5em;
+  line-height: 1em;
+}
+
+/* Every nesting level uses the same filled dot. BlockNote swaps the glyph per
+   depth by redeclaring `--bn-bullet-marker` on each nested block group ("◦"
+   then "▪︎"); pinning it on every group with !important wins over those
+   declarations at any depth. */
+.md-wysiwyg-body .bn-block-group {
+  --bn-bullet-marker: '•' !important;
 }
 
 /* No indent-guide lines anywhere in the editor: indented/nested blocks must

@@ -22,6 +22,7 @@ import type { LucideIcon } from 'lucide-react'
 import { CALLOUT_COLORS, CALLOUT_ICONS, CALLOUT_TITLES } from './dataTypes/callout'
 import './dataTypes/callout.css'
 import { QaAnswerBlockSpec, QaBlockSpec } from './QaBlock'
+import { blockToMarkdown, parseMarkdownWithColors } from './colorMarks'
 
 /**
  * Obsidian-style callout as a custom BlockNote block.
@@ -422,7 +423,7 @@ function parseSegments(editor: BodyEditor, lines: string[]): LooseBlock[] {
     const markdown = plain.join('\n')
     plain = []
     if (markdown.trim() === '') return
-    blocks.push(...(editor.tryParseMarkdownToBlocks(markdown) as unknown as LooseBlock[]))
+    blocks.push(...(parseMarkdownWithColors(editor, markdown) as unknown as LooseBlock[]))
   }
 
   let index = 0
@@ -461,7 +462,8 @@ function parseSegments(editor: BodyEditor, lines: string[]): LooseBlock[] {
         }
         // A plain quote without a callout marker: keep it as a quote block.
         blocks.push(
-          ...(editor.tryParseMarkdownToBlocks(
+          ...(parseMarkdownWithColors(
+            editor,
             quoteLines.map((quoteLine) => `> ${quoteLine}`).join('\n')
           ) as unknown as LooseBlock[])
         )
@@ -560,14 +562,13 @@ function parseQa(editor: BodyEditor, answered: boolean, lines: string[]): LooseB
   }
 }
 
-type MarkdownBlock = typeof bodySchema.PartialBlock
-
 /** Save: serialize the note body to markdown. Callout blocks become
  * `> [!type] Title` quotes and Q&A blocks `> [!que] [ ]` / `> [!ans]` quotes;
  * their own body and each nested child block are separated by blank `>`
  * lines so the block boundaries survive a reload (consecutive `> ` lines
  * would otherwise merge into one paragraph). Nested callouts/Q&As become
- * `>> [!type]` quotes, Obsidian style. */
+ * `>> [!type]` quotes, Obsidian style. Every block goes through
+ * `blockToMarkdown` so colored text runs survive the lossy serializer. */
 export async function calloutsToMarkdown(editor: BodyEditor): Promise<string> {
   const parts: string[] = []
   for (const block of editor.document as unknown as LooseBlock[]) {
@@ -578,7 +579,7 @@ export async function calloutsToMarkdown(editor: BodyEditor): Promise<string> {
     } else if (block.type === 'qa') {
       parts.push(await qaBlockToMarkdown(editor, block))
     } else {
-      parts.push(await editor.blocksToMarkdownLossy([block as unknown as MarkdownBlock]))
+      parts.push(await blockToMarkdown(editor, block))
     }
   }
   return parts.join('\n\n')
@@ -606,9 +607,7 @@ async function calloutBlockToMarkdown(
   }
   // trimEnd: the serializer appends a trailing newline that would break the
   // quote (an empty line ends a callout) on the next load.
-  const ownMarkdown = (
-    await editor.blocksToMarkdownLossy([own as unknown as MarkdownBlock])
-  ).trimEnd()
+  const ownMarkdown = (await blockToMarkdown(editor, own)).trimEnd()
   if (ownMarkdown !== '') {
     lines.push(...ownMarkdown.split('\n').map((line) => `${quotePrefix}${line}`))
   }
@@ -642,9 +641,7 @@ async function childToMarkdown(
   if (child.type === 'qaAnswer') return quotePrefix.trimEnd()
   // trimEnd: the serializer's trailing newline would otherwise become a
   // stray `> ` line after every child block.
-  const markdown = (
-    await editor.blocksToMarkdownLossy([child as unknown as MarkdownBlock])
-  ).trimEnd()
+  const markdown = (await blockToMarkdown(editor, child)).trimEnd()
   return markdown === '' ? quotePrefix.trimEnd() : markdown.replace(/^/gm, quotePrefix)
 }
 
@@ -666,9 +663,7 @@ async function qaBlockToMarkdown(
     props: { backgroundColor: 'default', textColor: 'default' },
     content: block.content ?? []
   }
-  const ownMarkdown = (
-    await editor.blocksToMarkdownLossy([own as unknown as MarkdownBlock])
-  ).trimEnd()
+  const ownMarkdown = (await blockToMarkdown(editor, own)).trimEnd()
   if (ownMarkdown !== '') {
     lines.push(...ownMarkdown.split('\n').map((line) => `${quotePrefix}${line}`))
   }
