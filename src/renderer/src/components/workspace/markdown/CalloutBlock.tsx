@@ -1,0 +1,702 @@
+import {
+  BlockNoteSchema,
+  BlockSchemaFromSpecs,
+  InlineContentSchemaFromSpecs,
+  insertOrUpdateBlockForSlashMenu,
+  StyleSchemaFromSpecs
+} from '@blocknote/core'
+import type { BlockNoteEditor } from '@blocknote/core'
+import {
+  createReactBlockSpec,
+  type DefaultReactSuggestionItem,
+  type ReactCustomBlockFrameProps,
+  type ReactCustomBlockRenderProps
+} from '@blocknote/react'
+import { useEffect, useRef, useState } from 'react'
+import { CircleHelp, Info } from 'lucide-react'
+import type { LucideIcon } from 'lucide-react'
+/* eslint-disable react-hooks/refs -- The block renders through BlockNote's
+   node-view framework: the title input and the nested-block slot are wired
+   with callback refs passed down during render, which is exactly how the
+   framework expects them to be used. */
+import { CALLOUT_COLORS, CALLOUT_ICONS, CALLOUT_TITLES } from './dataTypes/callout'
+import './dataTypes/callout.css'
+import { QaAnswerBlockSpec, QaBlockSpec } from './QaBlock'
+import { blockToMarkdown, parseMarkdownWithColors } from './colorMarks'
+
+/**
+ * Obsidian-style callout as a custom BlockNote block.
+ *
+ * The block keeps its body as inline content and allows nested child blocks
+ * (`children: { allow: 'blocks' }`), rendered inside the card via
+ * `renderFrame`/`slotRef` — so code blocks, lists and even other callouts
+ * can live inside it. Loading and saving go through a line-based markdown
+ * pre-parser (`parseCalloutsFromMarkdown` / `calloutsToMarkdown`) because
+ * BlockNote's own remark parser flattens blockquote children into inline
+ * text; the pre-parser keeps nested blocks intact across save/load
+ * round-trips and keeps the file format plain Obsidian markdown. The card
+ * reuses the styles of the old reading view (`dataTypes/callout.css`).
+ *
+ * NOTE: `createReactBlockSpec` returns a FACTORY — the schema must receive
+ * the invoked spec (`CalloutBlockSpec()`), passing the factory itself throws
+ * at module load and takes the whole viewer down with it.
+ */
+
+/** All supported callout types (drives the icon picker; order = menu order). */
+const CALLOUT_TYPES = Object.keys(CALLOUT_TITLES)
+
+const calloutConfig = {
+  type: 'callout',
+  propSchema: {
+    variant: { default: 'note' },
+    title: { default: '' },
+    fold: { default: 'none' }
+  },
+  content: 'inline',
+  children: { allow: 'blocks' }
+} as const
+
+/** Schema-agnostic structural shapes the block conversions operate on. */
+interface LooseInlineItem {
+  type: string
+  text?: string
+  styles?: Record<string, unknown>
+  [key: string]: unknown
+}
+
+interface LooseBlock {
+  type: string
+  props?: Record<string, unknown>
+  content?: LooseInlineItem[]
+  children?: unknown
+  [key: string]: unknown
+}
+
+/** The frame: the callout card itself. BlockNote renders nested child
+ * blocks (paragraphs, code blocks, lists, ...) into the slot, inside the
+ * card. */
+function CalloutBlockFrame(
+  props: ReactCustomBlockFrameProps<typeof calloutConfig>
+): React.JSX.Element {
+  const frameRef = useRef<HTMLDivElement | null>(null)
+  const block = props.block
+  const type = block.props.variant.toLowerCase()
+  const color = CALLOUT_COLORS[type] ?? CALLOUT_COLORS.info
+
+  // Clicking the card outside the title chip places the caret into the
+  // callout's own body — otherwise an empty (or text-free) card has no
+  // caret-mappable position and clicks appear to do nothing. Clicks inside a
+  // nested CHILD block (not the callout's own content) are left to
+  // ProseMirror; so are clicks on existing own body text, where PM maps the
+  // caret precisely.
+  useEffect(() => {
+    const el = frameRef.current
+    if (el === null) return
+    const handler = (e: MouseEvent): void => {
+      const target = e.target
+      if (!(target instanceof Element)) return
+      if (target.closest('.callout-title, .callout-icon-picker') !== null) return
+      const inOwnContent = target.closest('.callout-inner') !== null
+      const inChildBlock = target.closest('.bn-block-content') !== null
+      if (!inOwnContent && inChildBlock) return
+      const items = Array.isArray(props.block.content) ? props.block.content : []
+      const bodyEmpty =
+        items.length === 0 ||
+        items.every(
+          (item) =>
+            item.type === 'text' &&
+            typeof (item as { text?: string }).text === 'string' &&
+            (item as { text?: string }).text === ''
+        )
+      if (!bodyEmpty && inOwnContent && target.closest('.bn-inline-content') !== null) {
+        return
+      }
+      props.editor.setTextCursorPosition(props.block, 'end')
+      props.editor.focus()
+    }
+    el.addEventListener('click', handler)
+    return () => el.removeEventListener('click', handler)
+  }, [props.editor, props.block])
+
+  return (
+    <div
+      ref={frameRef}
+      className="callout"
+      data-callout={type}
+      style={{ '--callout-color': color } as React.CSSProperties}
+    >
+      <div className="callout-body" ref={props.slotRef} />
+    </div>
+  )
+}
+
+/** The inner content: the title chip row and the inline body. */
+function CalloutBlockView({
+  block,
+  editor,
+  contentRef
+}: ReactCustomBlockRenderProps<typeof calloutConfig>): React.JSX.Element {
+  const titleRef = useRef<HTMLInputElement | null>(null)
+  const iconRef = useRef<HTMLButtonElement | null>(null)
+  const panelRef = useRef<HTMLDivElement | null>(null)
+  const measureCtxRef = useRef<CanvasRenderingContext2D | null>(null)
+  const [pickerOpen, setPickerOpen] = useState(false)
+  const type = block.props.variant.toLowerCase()
+  const Icon: LucideIcon = CALLOUT_ICONS[type] ?? Info
+  const defaultTitle = CALLOUT_TITLES[type] ?? type.charAt(0).toUpperCase() + type.slice(1)
+  const title = block.props.title !== '' ? block.props.title : defaultTitle
+
+  // The body counts as empty when its inline content is missing or holds
+  // only empty text AND the callout has no nested children yet — a hint is
+  // shown in that case (regardless of focus, so the caret visibly sits at
+  // its start after clicking). Once a nested block exists the card is
+  // visibly non-empty, so the hint goes away.
+  const contentItems = Array.isArray(block.content) ? block.content : []
+  const bodyEmpty =
+    (block.children ?? []).length === 0 &&
+    (contentItems.length === 0 ||
+      contentItems.every(
+        (item) =>
+          item.type === 'text' &&
+          typeof (item as { text?: string }).text === 'string' &&
+          (item as { text?: string }).text === ''
+      ))
+
+  // Refs mirroring the picker callbacks: the native window-capture handler
+  // below stops event dispatch before it ever reaches React handlers, so the
+  // toggle/pick logic must be invoked from inside that handler via refs.
+  // The no-deps effect keeps the callbacks fresh after every render without
+  // touching refs during render itself.
+  const togglePickerRef = useRef<() => void>(() => {})
+  const pickVariantRef = useRef<(variant: string) => void>(() => {})
+  const closePickerRef = useRef<() => void>(() => {})
+  useEffect(() => {
+    togglePickerRef.current = (): void => setPickerOpen((v) => !v)
+    closePickerRef.current = (): void => setPickerOpen(false)
+    pickVariantRef.current = (variant: string): void => {
+      if (variant !== '' && variant !== block.props.variant) {
+        editor.updateBlock({ id: block.id }, { props: { variant } })
+      }
+      setPickerOpen(false)
+    }
+  })
+
+  // The title is a native <input>, deliberately NOT a contentEditable div.
+  // A contentEditable inside the editor DOM participates in the document
+  // selection, so focusing it fires `selectionchange` and ProseMirror's
+  // document-level handler "rescues" the selection back into the note body.
+  // An <input> is a separate editing host: its caret is invisible to
+  // window.getSelection(), so ProseMirror never touches it.
+  const autoSize = (): void => {
+    const el = titleRef.current
+    if (el === null) return
+    if (measureCtxRef.current === null) {
+      measureCtxRef.current = document.createElement('canvas').getContext('2d')
+    }
+    const ctx = measureCtxRef.current
+    if (ctx === null) return
+    const style = window.getComputedStyle(el)
+    ctx.font = `${style.fontWeight} ${style.fontSize} ${style.fontFamily}`
+    const text = el.value === '' ? ' ' : el.value
+    el.style.width = `${Math.ceil(ctx.measureText(text).width) + 2}px`
+  }
+
+  // Re-measure whenever the committed title (prop) or the typed value changes.
+  useEffect(() => {
+    autoSize()
+  })
+
+  // ProseMirror/BlockNote handle pointer events high up in the DOM (the
+  // editor root) and map a click anywhere in a block — including the title
+  // input, the icon and the picker panel — to the nearest text position, and
+  // may preventDefault the mousedown so it never focuses. We stop the events
+  // at the earliest possible point: a capture-phase listener on `window`.
+  // stopPropagation does NOT cancel the default action, so the browser still
+  // focuses the input and places the caret. Because stopped events never
+  // reach React, the icon toggle and the picker selection are invoked from
+  // here via the refs above. Clicks outside the header close the picker.
+  useEffect(() => {
+    const stop = (e: Event): void => {
+      const el = titleRef.current
+      const icon = iconRef.current
+      const panel = panelRef.current
+      const target = e.target
+      if (!(target instanceof Node)) return
+      if (el !== null && (target === el || el.contains(target))) {
+        e.stopPropagation()
+        closePickerRef.current()
+        return
+      }
+      if (icon !== null && (target === icon || icon.contains(target))) {
+        e.stopPropagation()
+        if (e.type === 'click') togglePickerRef.current()
+        return
+      }
+      if (panel !== null && (target === panel || panel.contains(target))) {
+        e.stopPropagation()
+        if (e.type === 'click') {
+          const button = target instanceof Element ? target.closest('button[data-variant]') : null
+          if (button !== null) pickVariantRef.current(button.getAttribute('data-variant') ?? '')
+        }
+        return
+      }
+      closePickerRef.current()
+    }
+    const types = ['mousedown', 'pointerdown', 'click', 'dblclick'] as const
+    for (const evtType of types) window.addEventListener(evtType, stop, true)
+    return () => {
+      for (const evtType of types) window.removeEventListener(evtType, stop, true)
+    }
+  }, [])
+
+  // Commits the typed title to the block prop on blur. The prop change is a
+  // document transaction, so it flows through the usual onChange ->
+  // debounced autosave path. When nothing changed, restore the effective
+  // display (an empty prop shows the default title again).
+  const commitTitle = (): void => {
+    const el = titleRef.current
+    if (el === null) return
+    const text = el.value
+    if (text !== block.props.title) {
+      editor.updateBlock({ id: block.id }, { props: { title: text } })
+      return
+    }
+    const display = block.props.title !== '' ? block.props.title : defaultTitle
+    if (el.value !== display) el.value = display
+    autoSize()
+  }
+
+  return (
+    <div className="callout-inner">
+      <div className={pickerOpen ? 'callout-title picker-open' : 'callout-title'}>
+        <button
+          ref={iconRef}
+          type="button"
+          className="callout-title-icon"
+          title="Change callout type"
+          aria-haspopup="listbox"
+          aria-expanded={pickerOpen}
+        >
+          <Icon className="callout-icon shrink-0" />
+        </button>
+        <input
+          ref={titleRef}
+          className="callout-title-inner"
+          type="text"
+          defaultValue={title}
+          spellCheck={false}
+          aria-label="Callout title"
+          onBlur={commitTitle}
+          onKeyDown={(e) => {
+            // Keep key events away from the editor's shortcuts; Enter
+            // commits, Escape reverts, and neither may submit anything.
+            e.stopPropagation()
+            if (e.key === 'Enter' || e.key === 'Escape') {
+              e.preventDefault()
+              if (e.key === 'Escape') e.currentTarget.value = title
+              e.currentTarget.blur()
+            }
+          }}
+          onInput={autoSize}
+        />
+        {pickerOpen && (
+          <div ref={panelRef} className="callout-icon-picker" role="listbox">
+            {CALLOUT_TYPES.map((t) => {
+              const RowIcon: LucideIcon = CALLOUT_ICONS[t] ?? Info
+              const active = t === type
+              return (
+                <button
+                  key={t}
+                  type="button"
+                  data-variant={t}
+                  role="option"
+                  aria-selected={active}
+                  className={active ? 'active' : undefined}
+                >
+                  <RowIcon className="callout-icon shrink-0" />
+                  <span>{CALLOUT_TITLES[t] ?? t}</span>
+                </button>
+              )
+            })}
+          </div>
+        )}
+      </div>
+      <div className="callout-content-wrap">
+        <div className="callout-content" ref={contentRef} />
+        {bodyEmpty && <div className="callout-placeholder">Type to add content...</div>}
+      </div>
+    </div>
+  )
+}
+
+const CalloutBlockSpec = createReactBlockSpec(calloutConfig, {
+  // Notion-style nesting: Enter in the body starts a new nested block,
+  // Enter on the last empty nested block exits below the callout, and
+  // Shift+Tab outdents a nested block out of it. (Lives on the
+  // IMPLEMENTATION — the framework resolves it into `implementation.keyboard`;
+  // the same key on the config is ignored for React block specs.)
+  experimental_keyboard: {
+    enter: 'into-children',
+    emptyChildEnter: 'exit-at-end'
+  },
+  render: (props) => (
+    <CalloutBlockView block={props.block} editor={props.editor} contentRef={props.contentRef} />
+  ),
+  renderFrame: (props) => (
+    <CalloutBlockFrame block={props.block} editor={props.editor} slotRef={props.slotRef} />
+  )
+})
+
+/** The note-body editor schema: BlockNote defaults plus the callout and
+ * Q&A blocks (both converted by the pre-parser below). `qaAnswer` is the
+ * divider block between a Q&A card's question lines and its answer lines. */
+export const bodySchema = BlockNoteSchema.create().extend({
+  blockSpecs: { callout: CalloutBlockSpec(), qa: QaBlockSpec(), qaAnswer: QaAnswerBlockSpec() }
+})
+
+type BodyEditor = BlockNoteEditor<
+  BlockSchemaFromSpecs<typeof bodySchema.blockSpecs>,
+  InlineContentSchemaFromSpecs<typeof bodySchema.inlineContentSpecs>,
+  StyleSchemaFromSpecs<typeof bodySchema.styleSpecs>
+>
+
+/** The `/` slash-menu item that inserts an empty callout at the cursor. */
+export function calloutSlashMenuItem(editor: BodyEditor): DefaultReactSuggestionItem {
+  return {
+    title: 'Callout',
+    badge: '> [!note]',
+    aliases: ['callout', 'admonition', 'note', 'info', 'warning', 'tip', 'quote', 'obsidian'],
+    group: 'Advanced',
+    icon: <Info size={18} />,
+    onItemClick: () => {
+      insertOrUpdateBlockForSlashMenu(editor, {
+        type: 'callout',
+        props: { variant: 'note', title: '', fold: 'none' }
+      })
+    }
+  }
+}
+
+/** The `/` slash-menu item that inserts an empty Q&A card at the cursor. */
+export function qaSlashMenuItem(editor: BodyEditor): DefaultReactSuggestionItem {
+  return {
+    title: 'Q & A',
+    badge: '> [!que] [ ]',
+    aliases: ['question', 'qa', 'q&a', 'answer', 'flashcard', 'study'],
+    group: 'Advanced',
+    icon: <CircleHelp size={18} />,
+    onItemClick: () => {
+      insertOrUpdateBlockForSlashMenu(editor, {
+        type: 'qa',
+        props: { answered: false },
+        // The answer section exists from the start (collapsed): the divider
+        // followed by an empty first line.
+        children: [{ type: 'qaAnswer' }, { type: 'paragraph' }]
+      })
+    }
+  }
+}
+
+/** Load: parse the note body markdown line by line, promoting contiguous
+ * `> [!type] Title` quote runs into callout blocks. Their inner lines are
+ * recursively parsed, so nested block types (code blocks, lists, even other
+ * callouts) inside a callout survive save/load round-trips. */
+export function parseCalloutsFromMarkdown(editor: BodyEditor, markdown: string): LooseBlock[] {
+  return parseSegments(editor, markdown.split('\n'))
+}
+
+const CALLOUT_LINE_RE = /^> ?/
+const CALLOUT_MARKER_LINE_RE = /^\[!([A-Za-z-]+)\]([+-]?) ?(.*)$/
+const FENCE_RE = /^\s*```/
+/** `[!ans]` at a line start (tolerating stray leading whitespace, e.g. after
+ * `>  ` with two spaces), optionally followed by the first answer line. */
+const ANS_MARKER_LINE_RE = /^[ \t]*\[!ans\][ \t]*(.*)$/
+/** `[ ]` / `[x]` checkbox right after a `[!que]` marker (+ optional text). */
+const QA_CHECKBOX_RE = /^\[([ xX])\][ \t]*(.*)$/
+
+function parseSegments(editor: BodyEditor, lines: string[]): LooseBlock[] {
+  const blocks: LooseBlock[] = []
+  let plain: string[] = []
+  let inFence = false
+
+  const flushPlain = (): void => {
+    const markdown = plain.join('\n')
+    plain = []
+    if (markdown.trim() === '') return
+    blocks.push(...(parseMarkdownWithColors(editor, markdown) as unknown as LooseBlock[]))
+  }
+
+  let index = 0
+  while (index < lines.length) {
+    const line = lines[index]
+    if (FENCE_RE.test(line)) {
+      inFence = !inFence
+      plain.push(line)
+      index += 1
+      continue
+    }
+    if (inFence) {
+      plain.push(line)
+      index += 1
+      continue
+    }
+    if (CALLOUT_LINE_RE.test(line)) {
+      flushPlain()
+      const quoteLines: string[] = []
+      while (index < lines.length && CALLOUT_LINE_RE.test(lines[index])) {
+        quoteLines.push(lines[index].replace(CALLOUT_LINE_RE, ''))
+        index += 1
+      }
+      const match = CALLOUT_MARKER_LINE_RE.exec(quoteLines[0] ?? '')
+      if (match === null) {
+        // Answer marker with stray leading whitespace (`>  [!ans]`): the
+        // quote run continues the previous question's answer.
+        const ansOnly = ANS_MARKER_LINE_RE.exec(quoteLines[0] ?? '')
+        const previous = blocks[blocks.length - 1]
+        if (ansOnly !== null && previous !== undefined && previous.type === 'qa') {
+          previous.children = [
+            ...((previous.children as LooseBlock[] | undefined) ?? []),
+            ...parseSegments(editor, [ansOnly[1], ...quoteLines.slice(1)])
+          ]
+          continue
+        }
+        // A plain quote without a callout marker: keep it as a quote block.
+        blocks.push(
+          ...(parseMarkdownWithColors(
+            editor,
+            quoteLines.map((quoteLine) => `> ${quoteLine}`).join('\n')
+          ) as unknown as LooseBlock[])
+        )
+        continue
+      }
+      const variant = match[1].toLowerCase()
+      const fold = match[2] === '+' ? 'open' : match[2] === '-' ? 'closed' : 'none'
+      const title = match[3].trim()
+
+      // Q&A: `> [!que] [ ]` / `[x]` opens a question. Lines up to the
+      // `[!ans]` marker are the question; the rest, the answer (children).
+      if (variant === 'que') {
+        const checkbox = QA_CHECKBOX_RE.exec(match[3])
+        if (checkbox !== null) {
+          blocks.push(parseQa(editor, checkbox[1] !== ' ', [checkbox[2], ...quoteLines.slice(1)]))
+          continue
+        }
+      }
+      // Blank-line layout: an `[!ans]` blockquote following a question (a
+      // blank line splits the two into separate quote runs) carries that
+      // question's answer — append it instead of a standalone block.
+      if (variant === 'ans') {
+        const previous = blocks[blocks.length - 1]
+        if (previous !== undefined && previous.type === 'qa') {
+          previous.children = [
+            ...((previous.children as LooseBlock[] | undefined) ?? []),
+            ...parseSegments(editor, [match[3], ...quoteLines.slice(1)])
+          ]
+          continue
+        }
+      }
+
+      // First inner paragraph = the callout's body text; any further inner
+      // blocks = nested children.
+      const inner = parseSegments(editor, quoteLines.slice(1))
+      let content: LooseInlineItem[] = []
+      let children: LooseBlock[] = inner
+      if (inner.length > 0 && inner[0].type === 'paragraph') {
+        content = (inner[0].content ?? []) as LooseInlineItem[]
+        children = inner.slice(1)
+      }
+      blocks.push({ type: 'callout', props: { variant, title, fold }, content, children })
+      continue
+    }
+    plain.push(line)
+    index += 1
+  }
+  flushPlain()
+  return blocks
+}
+
+/** A paragraph with no text (only empty text items). */
+function isEmptyParagraph(block: LooseBlock): boolean {
+  if (block.type !== 'paragraph') return false
+  const items = Array.isArray(block.content) ? block.content : []
+  return (
+    items.length === 0 || items.every((item) => item.type === 'text' && (item.text ?? '') === '')
+  )
+}
+
+/**
+ * Build a `qa` block from its quote lines (the marker line's remainder
+ * first). Lines up to the `[!ans]` marker are the question: its first block
+ * becomes the card's own inline content, any further blocks nested question
+ * lines (like a callout's children). The lines after the marker are the
+ * answer — nested blocks after a `qaAnswer` divider block (which renders the
+ * "Show / Hide answer" row between the two sections).
+ */
+function parseQa(editor: BodyEditor, answered: boolean, lines: string[]): LooseBlock {
+  const ansIndex = lines.findIndex((line) => ANS_MARKER_LINE_RE.test(line))
+  const questionLines = ansIndex === -1 ? lines : lines.slice(0, ansIndex)
+  const answerLines =
+    ansIndex === -1
+      ? []
+      : [lines[ansIndex].replace(ANS_MARKER_LINE_RE, '$1'), ...lines.slice(ansIndex + 1)]
+  const questionBlocks = parseSegments(editor, questionLines)
+  const first = questionBlocks[0]
+  const content: LooseInlineItem[] =
+    first !== undefined && first.type === 'paragraph'
+      ? ((first.content ?? []) as LooseInlineItem[])
+      : []
+  const questionChildren =
+    first !== undefined && first.type === 'paragraph' ? questionBlocks.slice(1) : questionBlocks
+  const answerBlocks = ansIndex === -1 ? [] : parseSegments(editor, answerLines)
+  return {
+    type: 'qa',
+    props: { answered },
+    content,
+    // Every card has an answer section: the divider followed by at least one
+    // line — an empty one when the file has no answer yet.
+    children: [
+      ...questionChildren,
+      { type: 'qaAnswer' },
+      ...(answerBlocks.length > 0 ? answerBlocks : [{ type: 'paragraph' }])
+    ]
+  }
+}
+
+/** Save: serialize the note body to markdown. Callout blocks become
+ * `> [!type] Title` quotes and Q&A blocks `> [!que] [ ]` / `> [!ans]` quotes;
+ * their own body and each nested child block are separated by blank `>`
+ * lines so the block boundaries survive a reload (consecutive `> ` lines
+ * would otherwise merge into one paragraph). Nested callouts/Q&As become
+ * `>> [!type]` quotes, Obsidian style. Every block goes through
+ * `blockToMarkdown` so colored text runs survive the lossy serializer. */
+export async function calloutsToMarkdown(editor: BodyEditor): Promise<string> {
+  const parts: string[] = []
+  for (const block of editor.document as unknown as LooseBlock[]) {
+    // A stray divider (outside a Q&A card) has no markdown of its own.
+    if (block.type === 'qaAnswer') continue
+    if (block.type === 'callout') {
+      parts.push(await calloutBlockToMarkdown(editor, block))
+    } else if (block.type === 'qa') {
+      parts.push(await qaBlockToMarkdown(editor, block))
+    } else {
+      parts.push(await blockToMarkdown(editor, block))
+    }
+  }
+  return parts.join('\n\n')
+}
+
+async function calloutBlockToMarkdown(
+  editor: BodyEditor,
+  block: LooseBlock,
+  quotePrefix = ''
+): Promise<string> {
+  const variant = typeof block.props?.variant === 'string' ? block.props.variant : 'note'
+  const title = typeof block.props?.title === 'string' ? block.props.title : ''
+  const fold = typeof block.props?.fold === 'string' ? block.props.fold : 'none'
+  const foldChar = fold === 'open' ? '+' : fold === 'closed' ? '-' : ''
+  const marker = `[!${variant}]${foldChar}${title !== '' ? ` ${title}` : ''}`
+
+  const lines: string[] = [`${quotePrefix}> ${marker}`]
+
+  // The callout's own inline content (body text) first, serialized as a
+  // plain quote block (custom block types don't have serializers).
+  const own = {
+    type: 'quote',
+    props: { backgroundColor: 'default', textColor: 'default' },
+    content: block.content ?? []
+  }
+  // trimEnd: the serializer appends a trailing newline that would break the
+  // quote (an empty line ends a callout) on the next load.
+  const ownMarkdown = (await blockToMarkdown(editor, own)).trimEnd()
+  if (ownMarkdown !== '') {
+    lines.push(...ownMarkdown.split('\n').map((line) => `${quotePrefix}${line}`))
+  }
+
+  // Nested child blocks, each quoted line by line and separated by a blank
+  // quote line so paragraphs stay distinct blocks on reload.
+  const children = (block.children ?? []) as LooseBlock[]
+  if (children.length > 0) {
+    if (ownMarkdown !== '') lines.push(`${quotePrefix}>`)
+    for (const child of children) {
+      lines.push(await childToMarkdown(editor, child, `${quotePrefix}> `))
+      lines.push(`${quotePrefix}>`)
+    }
+    lines.pop()
+  }
+
+  return lines.join('\n')
+}
+
+/** One nested child block as quoted markdown. Callouts and Q&A blocks recurse
+ * (deeper quote prefix, Obsidian style); any other block goes through
+ * BlockNote's serializer with every line quoted. */
+async function childToMarkdown(
+  editor: BodyEditor,
+  child: LooseBlock,
+  quotePrefix: string
+): Promise<string> {
+  if (child.type === 'qa') return qaBlockToMarkdown(editor, child, quotePrefix)
+  if (child.type === 'callout') return calloutBlockToMarkdown(editor, child, quotePrefix)
+  // A stray divider (outside a Q&A card) has no markdown of its own.
+  if (child.type === 'qaAnswer') return quotePrefix.trimEnd()
+  // trimEnd: the serializer's trailing newline would otherwise become a
+  // stray `> ` line after every child block.
+  const markdown = (await blockToMarkdown(editor, child)).trimEnd()
+  return markdown === '' ? quotePrefix.trimEnd() : markdown.replace(/^/gm, quotePrefix)
+}
+
+/** Save: a Q&A block as the `> [!que] [ ]` question quote (its own line, then
+ * each further question line) followed by the `> [!ans]` answer quote — the
+ * format the reading view (`dataTypes/qa`) renders. Question and answer lines
+ * are the nested children, split at the `qaAnswer` divider; without a divider
+ * there is no answer yet and no marker is written. */
+async function qaBlockToMarkdown(
+  editor: BodyEditor,
+  block: LooseBlock,
+  quotePrefix = ''
+): Promise<string> {
+  const answered = block.props?.answered === true
+  const lines: string[] = [`${quotePrefix}> [!que] ${answered ? '[x]' : '[ ]'}`]
+
+  const own = {
+    type: 'quote',
+    props: { backgroundColor: 'default', textColor: 'default' },
+    content: block.content ?? []
+  }
+  const ownMarkdown = (await blockToMarkdown(editor, own)).trimEnd()
+  if (ownMarkdown !== '') {
+    lines.push(...ownMarkdown.split('\n').map((line) => `${quotePrefix}${line}`))
+  }
+
+  const children = (block.children ?? []) as LooseBlock[]
+  const dividerAt = children.findIndex((child) => child.type === 'qaAnswer')
+  const questionChildren = dividerAt === -1 ? children : children.slice(0, dividerAt)
+  const answerChildren = dividerAt === -1 ? [] : children.slice(dividerAt + 1)
+  // Further question lines (blocks after the card's own line), each separated
+  // by a blank quote line so they stay distinct blocks on reload.
+  if (questionChildren.length > 0) {
+    if (ownMarkdown !== '') lines.push(`${quotePrefix}>`)
+    for (const child of questionChildren) {
+      lines.push(await childToMarkdown(editor, child, `${quotePrefix}> `))
+      lines.push(`${quotePrefix}>`)
+    }
+    lines.pop()
+  }
+  // The answer: the blocks after the divider, under the `[!ans]` marker. When
+  // every answer line is empty only the bare marker is written (the parser
+  // re-creates the empty first line on load), so a fresh card does not gain
+  // trailing blank quote lines.
+  if (dividerAt !== -1) {
+    lines.push(`${quotePrefix}> [!ans]`)
+    const hasContent = answerChildren.some((child) => !isEmptyParagraph(child))
+    if (hasContent) {
+      for (const child of answerChildren) {
+        lines.push(await childToMarkdown(editor, child, `${quotePrefix}> `))
+        lines.push(`${quotePrefix}>`)
+      }
+      lines.pop()
+    }
+  }
+
+  return lines.join('\n')
+}

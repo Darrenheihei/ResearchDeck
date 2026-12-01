@@ -5,5 +5,9 @@ declare global {
   interface Window {
     electron: ElectronAPI
     api: ResearchDeckApi
+    fileBridge: {
+      /** Electron-only: absolute path of an OS File object. */
+      getPathForFile(file: File): string
+    }
   }
 }

@@ -111,6 +111,7 @@ body {
     -webkit-user-select: text;
     user-select: text;
   }
+
   --min-font-size: 1;
   --text-scale-factor: calc(var(--total-scale-factor) * var(--min-font-size));
   --min-font-size-inv: calc(1 / var(--min-font-size));
@@ -219,4 +220,893 @@ body {
 
 .tab-strip::-webkit-scrollbar-thumb:hover {
   background-color: var(--ink-soft);
+}
+
+/* Markdown reader body (centered reading column). */
+.md-body {
+  color: var(--color-ink);
+  font-size: 0.9375rem;
+  line-height: 1.75;
+  overflow-wrap: break-word;
+}
+
+.md-body > :first-child {
+  margin-top: 0;
+}
+
+.md-body h1,
+.md-body h2,
+.md-body h3,
+.md-body h4,
+.md-body h5,
+.md-body h6 {
+  font-weight: 600;
+  line-height: 1.3;
+  margin-top: 1.75em;
+  margin-bottom: 0.4em;
+}
+
+.md-body h1 {
+  font-size: 1.75em;
+}
+
+.md-body h2 {
+  font-size: 1.4em;
+}
+
+.md-body h3 {
+  font-size: 1.15em;
+}
+
+.md-body h4,
+.md-body h5,
+.md-body h6 {
+  font-size: 1em;
+}
+
+.md-body p {
+  margin: 0.9em 0;
+}
+
+.md-body a {
+  color: var(--accent);
+  text-decoration: none;
+}
+
+.md-body a:hover {
+  text-decoration: underline;
+}
+
+.md-body ul,
+.md-body ol {
+  margin: 0.9em 0;
+  padding-left: 1.6em;
+}
+
+.md-body ul {
+  list-style: disc;
+}
+
+.md-body ol {
+  list-style: decimal;
+}
+
+.md-body li {
+  margin: 0.3em 0;
+}
+
+.md-body li > ul,
+.md-body li > ol {
+  margin: 0.3em 0;
+}
+
+.md-body blockquote {
+  margin: 1em 0;
+  padding: 0.2em 1em;
+  border-left: 3px solid var(--accent);
+  color: var(--ink-soft);
+}
+
+.md-body code {
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 0.85em;
+  background: var(--surface-raised);
+  border-radius: 4px;
+  padding: 0.15em 0.4em;
+}
+
+.md-body pre {
+  background: var(--surface-raised);
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  padding: 0.9em 1.1em;
+  overflow-x: auto;
+  line-height: 1.6;
+}
+
+.md-body pre code {
+  background: transparent;
+  border: none;
+  padding: 0;
+}
+
+.md-body table {
+  border-collapse: collapse;
+  margin: 1em 0;
+  width: 100%;
+  font-size: 0.9em;
+}
+
+.md-body th,
+.md-body td {
+  border: 1px solid var(--line);
+  padding: 0.45em 0.8em;
+  text-align: left;
+}
+
+.md-body th {
+  background: var(--surface-raised);
+  font-weight: 600;
+}
+
+.md-body hr {
+  border: none;
+  border-top: 1px solid var(--line);
+  margin: 0.5em 0 1em 0;
+}
+
+.md-body img {
+  max-width: 100%;
+}
+
+/* Frontmatter properties panel (Obsidian/Notion style) */
+.md-properties {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin: 0 0 1.5em;
+  padding: 12px 14px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background-color: var(--surface-raised);
+}
+
+.md-property {
+  display: flex;
+  align-items: baseline;
+  gap: 12px;
+  font-size: 0.85em;
+  cursor: text;
+}
+
+/* Rating rows: center the star widget vertically (a baseline-aligned
+   inline-flex widget sits a few pixels higher than text rows). */
+.md-property-rating {
+  align-items: center;
+}
+
+/* The star glyphs switch font-size between ☆ and ⭐, which would shift a
+   baseline-aligned row — center the stars instead. */
+.md-property-rating .md-property-values {
+  align-items: center;
+}
+
+.md-property-key {
+  flex-shrink: 0;
+  width: 110px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--ink-soft);
+  font-weight: 500;
+}
+
+.md-property-values {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 6px;
+  flex: 1;
+  min-width: 0;
+}
+
+.md-property-input {
+  flex: 1;
+  min-width: 0;
+  padding: 1px 4px;
+  border: none;
+  border-bottom: 1px solid transparent;
+  border-radius: 0;
+  background: none;
+  color: var(--ink);
+  font: inherit;
+}
+
+textarea.md-property-input {
+  resize: none;
+  overflow: hidden;
+  white-space: pre-wrap;
+  word-break: break-word;
+  min-height: 1.4em;
+  line-height: 1.4;
+}
+
+.md-property-input:hover {
+  border-bottom-color: var(--line);
+}
+
+.md-property-input:focus {
+  outline: none;
+  border-bottom-color: var(--accent);
+}
+
+.md-property-input.pending {
+  opacity: 0.5;
+  pointer-events: none;
+}
+
+.md-property-value {
+  color: var(--ink);
+}
+
+.md-property-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 1px 8px;
+  border-radius: 9999px;
+  background-color: var(--accent-soft);
+  color: var(--accent);
+  font-weight: 500;
+}
+
+/* Multi-value chips (`aliases`, `Categories`): hover reveals a delete cross. */
+.md-property-chip-clear {
+  display: none;
+  align-items: center;
+  justify-content: center;
+  width: 14px;
+  height: 14px;
+  margin-right: -4px;
+  padding: 0;
+  border: none;
+  border-radius: 9999px;
+  background: none;
+  color: inherit;
+  cursor: pointer;
+}
+
+.md-property-chip:hover .md-property-chip-clear {
+  display: inline-flex;
+}
+
+.md-property-chip-clear:hover {
+  color: var(--danger);
+}
+
+.md-property-chip-clear-icon {
+  height: 10px;
+  width: 10px;
+}
+
+/* Ghost chip that opens the add-value input. */
+.md-property-add {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 10px;
+  border: 1px dashed var(--line);
+  border-radius: 9999px;
+  background: none;
+  color: var(--ink-soft);
+  font: inherit;
+  font-size: 0.9em;
+  cursor: pointer;
+}
+
+.md-property-add:hover {
+  color: var(--accent);
+  border-color: var(--accent);
+  background-color: var(--accent-soft);
+}
+
+/* In-place chip editing: the chip itself becomes the input, keeping its
+   position and pill shape; add mode reuses the ghost chip's dashed pill. */
+.md-property-chip-input,
+.md-property-add-input {
+  min-width: 0;
+  border: none;
+  border-radius: 9999px;
+  background: none;
+  color: var(--accent);
+  font: inherit;
+  font-weight: 500;
+  outline: none;
+}
+
+.md-property-chip-input {
+  padding: 1px 8px;
+  background-color: var(--accent-soft);
+}
+
+.md-property-add-input {
+  padding: 1px 10px;
+  border: 1px dashed var(--line);
+  color: var(--ink-soft);
+  font-size: 0.9em;
+}
+
+.md-property-add-input:focus {
+  border-color: var(--accent);
+  color: var(--ink);
+}
+
+.md-property-chip-input.pending,
+.md-property-add-input.pending {
+  opacity: 0.5;
+  pointer-events: none;
+}
+
+.md-property-empty {
+  color: var(--ink-soft);
+}
+
+/* Drop-target highlight while dragging a vault file over the PDF field. */
+.md-property.dragover {
+  outline: 1px dashed var(--accent);
+  outline-offset: -1px;
+  background-color: var(--accent-soft);
+}
+
+/* 5-star rating widget (`Familiarity`, `Rating` fields), in half-star steps */
+.md-rating {
+  display: inline-flex;
+  align-items: center;
+  gap: 0px;
+}
+
+.md-rating.pending {
+  opacity: 0.5;
+  pointer-events: none;
+}
+
+.md-rating-star {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 20px;
+  height: 20px;
+  padding: 0;
+  border: none;
+  background: none;
+  cursor: pointer;
+  font-size: 15px;
+  line-height: 1;
+}
+
+/* A star is layered: the empty glyph underneath (the same ⭐, desaturated),
+   then the filled glyph clipped over the rated share of its width (a half
+   star = its left half), then the hover-preview ghost next to it. Every layer
+   is the same glyph, so all states are the same size. */
+.md-rating-star-base {
+  filter: grayscale(1);
+  opacity: 0.45;
+}
+
+.md-rating-star-layer {
+  position: absolute;
+  inset: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  pointer-events: none;
+}
+
+.md-rating-star-layer.ghost {
+  opacity: 0.4;
+}
+
+.md-property-clear {
+  display: none;
+  align-items: center;
+  justify-content: center;
+  height: 18px;
+  width: 18px;
+  padding: 0;
+  border: none;
+  border-radius: 4px;
+  background: none;
+  color: var(--ink-soft);
+  cursor: pointer;
+}
+
+/* The clear (X) button appears next to the rating on row hover. */
+.md-property:hover .md-property-clear {
+  display: inline-flex;
+}
+
+.md-property-clear:hover {
+  color: var(--danger);
+}
+
+.md-property-clear-icon {
+  height: 12px;
+  width: 12px;
+}
+
+/* Calendar popup for date properties (Obsidian-style header: month dropdown
+   plus a directly typeable year field). */
+.md-date-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 59;
+}
+
+/* The inline dd/mm/yyyy field stays above the popup's close backdrop, so
+   the previous date remains visible and the field stays editable while the
+   calendar is open. */
+.md-property-date-input {
+  position: relative;
+  z-index: 61;
+}
+
+.md-date-picker {
+  position: fixed;
+  z-index: 60;
+  width: 264px;
+  padding: 8px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--surface);
+  box-shadow: 0 8px 24px rgb(0 0 0 / 25%);
+  user-select: none;
+}
+
+.md-date-header {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  margin-bottom: 6px;
+}
+
+.md-date-nav {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 20px;
+  height: 22px;
+  padding: 0;
+  border: none;
+  border-radius: 4px;
+  background: none;
+  color: var(--ink-soft);
+  cursor: pointer;
+}
+
+.md-date-nav:hover {
+  color: var(--accent);
+  background-color: var(--accent-soft);
+}
+
+.md-date-nav-icon {
+  height: 13px;
+  width: 13px;
+}
+
+.md-date-month {
+  flex: 1;
+  min-width: 0;
+  padding: 2px 4px;
+  border: none;
+  border-radius: 4px;
+  background: none;
+  color: var(--ink);
+  font: inherit;
+  font-weight: 500;
+  cursor: pointer;
+}
+
+.md-date-month:hover {
+  background-color: var(--accent-soft);
+}
+
+.md-date-year {
+  width: 56px;
+  padding: 2px 4px;
+  border: none;
+  border-radius: 4px;
+  background: none;
+  color: var(--ink);
+  font: inherit;
+  font-weight: 500;
+  text-align: center;
+}
+
+.md-date-year:hover,
+.md-date-year:focus {
+  background-color: var(--accent-soft);
+  outline: none;
+}
+
+/* Hide the number-input spinners — the header arrows and typing suffice. */
+.md-date-year::-webkit-outer-spin-button,
+.md-date-year::-webkit-inner-spin-button {
+  -webkit-appearance: none;
+  margin: 0;
+}
+
+.md-date-grid {
+  display: grid;
+  grid-template-columns: repeat(7, 1fr);
+  gap: 2px;
+}
+
+.md-date-weekday {
+  padding: 4px 0;
+  color: var(--ink-soft);
+  font-size: 10px;
+  font-weight: 500;
+  text-align: center;
+}
+
+.md-date-cell {
+  height: 28px;
+  padding: 0;
+  border: none;
+  border-radius: 6px;
+  background: none;
+  color: var(--ink);
+  font: inherit;
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.md-date-cell:hover {
+  background-color: var(--accent-soft);
+}
+
+.md-date-cell-outside {
+  color: var(--ink-soft);
+  opacity: 0.55;
+}
+
+.md-date-cell-today {
+  box-shadow: inset 0 0 0 1px var(--line);
+}
+
+.md-date-cell-selected,
+.md-date-cell-selected:hover {
+  background-color: var(--accent);
+  color: var(--surface);
+  font-weight: 600;
+}
+
+.md-date-footer {
+  display: flex;
+  justify-content: center;
+  margin-top: 6px;
+  padding-top: 6px;
+  border-top: 1px solid var(--line);
+}
+
+.md-date-today {
+  padding: 3px 14px;
+  border: none;
+  border-radius: 6px;
+  background: none;
+  color: var(--accent);
+  font: inherit;
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+}
+
+.md-date-today:hover {
+  background-color: var(--accent-soft);
+}
+
+/* Cmd-hover preview popover for vault PDF references. */
+.md-pdf-preview {
+  position: fixed;
+  z-index: 60;
+  display: flex;
+  flex-direction: column;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  overflow: hidden;
+  background: var(--surface);
+  box-shadow: 0 8px 24px rgb(0 0 0 / 25%);
+}
+
+.md-pdf-preview-bar {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  flex-shrink: 0;
+  padding: 4px 8px;
+  border-bottom: 1px solid var(--line);
+  background-color: var(--surface-raised);
+}
+
+.md-pdf-preview-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  height: 20px;
+  width: 20px;
+  padding: 0;
+  border: none;
+  border-radius: 4px;
+  background: none;
+  color: var(--ink-soft);
+  cursor: pointer;
+}
+
+.md-pdf-preview-btn:hover {
+  color: var(--accent);
+  background-color: var(--accent-soft);
+}
+
+.md-pdf-preview-btn-icon {
+  height: 12px;
+  width: 12px;
+}
+
+.md-pdf-preview-zoom {
+  min-width: 36px;
+  text-align: center;
+  color: var(--ink);
+  font-size: 11px;
+}
+
+/* Notion-style BlockNote body editor: transparent chrome, article
+   typography, comfortable click area below the content. The editor has no
+   inline padding: text lines, full-bleed blocks (callout and Q&A cards, code
+   blocks, tables, media) and the properties box above all share the same
+   left/right edges — a text line starts where a block's border starts. */
+.md-wysiwyg-body {
+  min-height: 40vh;
+  cursor: text;
+}
+
+.md-wysiwyg-body .bn-container,
+.md-wysiwyg-body .bn-editor {
+  width: 100%;
+}
+
+.md-wysiwyg-body .bn-editor {
+  padding: 4px 0;
+}
+
+/* Heading scale — Obsidian's default scale (a 1.125 modular ratio, in em
+   relative to the editor's base font size), set through BlockNote's per-level
+   `--level` custom property, which it consumes as `font-size: var(--level)`.
+   (BlockNote's own defaults were H1 3em, H2 2em, H3 1.3em, H4 1em, H5 .9em,
+   H6 .8em.) Adjust a level's value here; level-1 headings carry no
+   `data-level` attribute, hence the :not(). */
+.md-wysiwyg-body [data-content-type='heading']:not([data-level]) {
+  --level: 1.802em; /* H1 */
+}
+
+.md-wysiwyg-body [data-content-type='heading'][data-level='2'] {
+  --level: 1.602em; /* H2 */
+}
+
+.md-wysiwyg-body [data-content-type='heading'][data-level='3'] {
+  --level: 1.424em; /* H3 */
+}
+
+.md-wysiwyg-body [data-content-type='heading'][data-level='4'] {
+  --level: 1.266em; /* H4 */
+}
+
+.md-wysiwyg-body [data-content-type='heading'][data-level='5'] {
+  --level: 1.125em; /* H5 */
+}
+
+.md-wysiwyg-body [data-content-type='heading'][data-level='6'] {
+  --level: 1em; /* H6 */
+}
+
+/* Horizontal rules (`---`): a thicker gray line, Obsidian style (Obsidian
+   draws a 2px rule in its border color; BlockNote's default is 1px). */
+.md-wysiwyg-body [data-content-type='divider'] > hr {
+  border: none;
+  border-top: 2px solid var(--line);
+}
+
+/* Unordered-list bullets. BlockNote draws the marker as a text glyph ("•",
+   "◦", "▪︎" by nesting level) in a ::before at the body font size, which
+   renders as a tiny ~4px dot. Scale the glyph up to a Notion/Obsidian-sized
+   dot. `line-height: 1em` resolves against the *scaled* font-size, so the
+   pseudo-element's line box stays at the row's 1.5em and the list item's
+   height and text alignment are unchanged. Adjust the 1.5 factor to taste. */
+.md-wysiwyg-body .bn-block-content[data-content-type='bulletListItem']::before {
+  font-size: 1.5em;
+  line-height: 1em;
+}
+
+/* Every nesting level uses the same filled dot. BlockNote swaps the glyph per
+   depth by redeclaring `--bn-bullet-marker` on each nested block group ("◦"
+   then "▪︎"); pinning it on every group with !important wins over those
+   declarations at any depth. */
+.md-wysiwyg-body .bn-block-group {
+  --bn-bullet-marker: '•' !important;
+}
+
+/* No indent-guide lines anywhere in the editor: indented/nested blocks must
+   not get the vertical line on their left. BlockNote draws it as a ::before
+   border on every block inside a nested block group; `display: none` +
+   `!important` wins against the library's higher-specificity border rule
+   regardless of stylesheet injection order. */
+.md-wysiwyg-body .bn-block-group .bn-block-group .bn-block-outer::before {
+  display: none !important;
+}
+
+/* Callout blocks stretch across the entire content width (they are flex
+   children inside BlockNote's `.bn-block-content` and would otherwise
+   size to fit their text). */
+/* No slide/grow animation when blocks are inserted or removed: BlockNote
+   animates block margins and its :before spacer via the transitions below. */
+.md-wysiwyg-body .bn-block-outer,
+.md-wysiwyg-body .bn-block-content,
+.md-wysiwyg-body .bn-block-content:before,
+.md-wysiwyg-body .bn-block-outer:before,
+.md-wysiwyg-body .bn-block-group .bn-block-group .bn-block-outer:before {
+  transition: none !important;
+  animation: none !important;
+}
+
+/* Slash menu rows: one line each — icon, block name, and the markdown
+   syntax in gray on the right edge. The per-item explanation text is hidden.
+   Vertical spacing is tightened: BlockNote's own stylesheet sets a uniform
+   ~47px min-height per full-size row and pads the icon into a 8px box, both
+   of which need !important to beat (its CSS is injected at runtime). */
+.bn-suggestion-menu {
+  gap: 1px !important;
+  min-width: 480px !important;
+}
+
+.bn-suggestion-menu .bn-suggestion-menu-item {
+  align-items: center;
+  padding: 1px 8px !important;
+  min-height: 0 !important;
+  height: auto !important;
+  line-height: 1.4 !important;
+}
+
+.bn-suggestion-menu .bn-mt-suggestion-menu-item-body {
+  flex-direction: row !important;
+  align-items: baseline;
+  gap: 8px;
+  flex: 1 1 auto;
+  min-width: 0;
+  padding-right: 8px;
+}
+
+.bn-suggestion-menu .bn-mt-suggestion-menu-item-title {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  margin: 5px;
+}
+
+.bn-suggestion-menu .bn-mt-suggestion-menu-item-subtitle {
+  display: none !important;
+}
+
+.bn-suggestion-menu .bn-mt-suggestion-menu-item-section[data-position='right'] {
+  margin-left: auto;
+  color: var(--ink-soft, #8a8f98);
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 12px;
+  white-space: nowrap;
+}
+
+.bn-suggestion-menu .bn-mt-suggestion-menu-item-section[data-position='left'] {
+  padding: 2px 4px !important;
+  background-color: transparent !important;
+}
+
+.bn-suggestion-menu .bn-mt-suggestion-menu-item-section[data-position='left'] svg {
+  width: 16px;
+  height: 16px;
+}
+
+.md-wysiwyg-body .callout {
+  flex: 1 1 auto;
+  width: 100%;
+  min-width: 0;
+}
+
+.md-pdf-preview-pages {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 8px;
+  background-color: var(--surface-raised);
+}
+
+/* Notice shown when the hovered PDF lives outside the vault. */
+.md-pdf-preview-note {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+  padding: 16px;
+  color: var(--ink-soft);
+  font-size: 12px;
+  text-align: center;
+}
+
+.md-pdf-preview-note-icon {
+  height: 28px;
+  width: 28px;
+  opacity: 0.7;
+}
+
+.md-pdf-preview-note p {
+  margin: 0;
+  max-width: 320px;
+  line-height: 1.5;
+}
+
+.md-pdf-preview-note-link {
+  padding: 4px 12px;
+  border: none;
+  border-radius: 6px;
+  background: none;
+  color: var(--accent);
+  font: inherit;
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+}
+
+.md-pdf-preview-note-link:hover {
+  background-color: var(--accent-soft);
+}
+
+.md-pdf-preview-page {
+  display: block;
+  margin: 0 auto 8px;
+  box-shadow: 0 1px 4px rgb(0 0 0 / 15%);
+}
+
+.md-property-link {
+  color: var(--accent);
+  text-decoration: none;
+  word-break: break-all;
+}
+
+.md-property-link:hover {
+  text-decoration: underline;
+}
+
+/* Path-style PDF references render as buttons styled like links. */
+button.md-property-link {
+  border: none;
+  background: none;
+  padding: 0;
+  cursor: pointer;
+  font: inherit;
+  text-align: left;
+}
+
+.md-property-value.md-property-editable {
+  display: inline-flex;
+  flex: 1;
+  min-width: 0;
+  padding: 0;
+  border: none;
+  background: none;
+  color: var(--ink);
+  font: inherit;
+  text-align: left;
+  cursor: text;
+  white-space: pre-wrap;
+  word-break: break-word;
 }

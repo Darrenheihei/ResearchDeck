@@ -28,5 +28,14 @@ export default defineConfig(
       ...eslintPluginReactRefresh.configs.vite.rules
     }
   },
+  {
+    files: ['src/renderer/src/components/workspace/markdown/**/*.{ts,tsx}'],
+    rules: {
+      // Data-type modules export a registration object by design (the
+      // renderer lives next to its detector); HMR granularity is irrelevant
+      // for these leaf modules.
+      'react-refresh/only-export-components': 'off'
+    }
+  },
   eslintConfigPrettier
 )

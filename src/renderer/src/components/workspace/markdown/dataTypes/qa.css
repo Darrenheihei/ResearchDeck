@@ -1,0 +1,380 @@
+/* Q&A cards — a registered Markdown "data type".
+   Same legend-chip language as callouts; accent-toned, with an automatic
+   question number and an optional answer section. */
+.qa {
+  --qa-color: var(--accent);
+  --qa-border-color: color-mix(in srgb, var(--qa-color) 45%, transparent);
+
+  position: relative;
+  margin: 1.25em 0;
+  padding: 18px 16px 12px;
+  border: 1px solid var(--qa-border-color);
+  border-radius: 10px;
+  background-color: color-mix(in srgb, var(--qa-color) 6%, transparent);
+}
+
+.qa-title {
+  position: absolute;
+  top: 0;
+  left: 14px;
+  transform: translateY(-50%);
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding: 2px 10px;
+  border: 1px solid var(--qa-border-color);
+  border-radius: 9999px;
+  background-color: var(--color-surface);
+  font-size: 0.8em;
+  font-weight: 600;
+  line-height: 1.4;
+  white-space: nowrap;
+}
+
+.qa-number {
+  color: var(--qa-color);
+}
+
+.qa-status {
+  display: inline-flex;
+  align-items: center;
+  padding: 0;
+  border: none;
+  background: none;
+  cursor: pointer;
+}
+
+.qa-status:hover {
+  opacity: 0.65;
+}
+
+.qa-status.pending {
+  opacity: 0.35;
+  pointer-events: none;
+}
+
+.qa-answered .qa-status-icon {
+  color: var(--ok);
+}
+
+.qa-open .qa-status-icon {
+  color: var(--ink-soft);
+  opacity: 0.55;
+}
+
+.qa-status-icon {
+  height: 14px;
+  width: 14px;
+}
+
+.qa-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.qa-question {
+  white-space: pre-line;
+}
+
+.qa-toggle {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  height: 22px;
+  width: 22px;
+  padding: 0;
+  border: 1px solid var(--qa-border-color);
+  border-radius: 6px;
+  background-color: var(--color-surface);
+  color: var(--ink-soft);
+  cursor: pointer;
+}
+
+.qa-toggle:hover {
+  color: var(--qa-color);
+}
+
+.qa-toggle-icon {
+  height: 14px;
+  width: 14px;
+  transition: transform 0.15s ease;
+}
+
+.qa-toggle-icon.open {
+  transform: rotate(180deg);
+}
+
+/* Delete control: a small chip mirroring the legend on the right border,
+   revealed on card hover. Opacity (not display) keeps the layout stable and
+   the button keyboard-reachable via :focus-visible. */
+.qa-delete {
+  position: absolute;
+  top: 0;
+  right: 14px;
+  transform: translateY(-50%);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  height: 22px;
+  width: 22px;
+  padding: 0;
+  border: 1px solid var(--qa-border-color);
+  border-radius: 9999px;
+  background-color: var(--color-surface);
+  color: var(--ink-soft);
+  cursor: pointer;
+  opacity: 0;
+  transition:
+    opacity 0.12s ease,
+    color 0.12s ease,
+    border-color 0.12s ease;
+}
+
+.qa:hover .qa-delete,
+.qa-delete:focus-visible {
+  opacity: 1;
+}
+
+.qa-delete:hover {
+  color: var(--danger);
+  border-color: color-mix(in srgb, var(--danger) 45%, transparent);
+}
+
+.qa-delete.pending {
+  opacity: 0.35;
+  pointer-events: none;
+}
+
+.qa-delete-icon {
+  height: 12px;
+  width: 12px;
+}
+
+.qa-answer {
+  /* Collapsible answer: the grid row animates 0fr -> 1fr on expand.
+     Collapsed = `display: none`, so the container takes no space at all;
+     `allow-discrete` + `@starting-style` keep the animation working. */
+  display: none;
+  grid-template-rows: 0fr;
+  visibility: hidden;
+  /* Breathing room between the question and the answer panel (no space
+     while collapsed — `display: none`). */
+  margin-top: 8px;
+  transition:
+    grid-template-rows 0.2s ease,
+    visibility 0.2s,
+    display 0.2s allow-discrete;
+}
+
+.qa-answer.open {
+  display: grid;
+  grid-template-rows: 1fr;
+  visibility: visible;
+
+  @starting-style {
+    grid-template-rows: 0fr;
+    visibility: hidden;
+  }
+}
+
+.qa-answer-inner {
+  overflow: hidden;
+  min-height: 0;
+  padding: 8px 12px;
+  border-radius: 8px;
+  /* Slightly deeper tint than the card background sets the answer apart. */
+  background-color: color-mix(in srgb, var(--qa-color) 12%, transparent);
+}
+
+.qa-answer-inner > :first-child {
+  margin-top: 0.25em;
+}
+
+.qa-answer-inner > :last-child {
+  margin-bottom: 0.25em;
+}
+
+/* "No answer yet" — a plain hint line, not a collapsible panel. It reuses
+   the `.qa-answer` class in the markup, so undo the collapsed-panel hiding
+   inherited from it. */
+.qa-answer-none {
+  display: block;
+  visibility: visible;
+  margin-top: 4px;
+  padding: 0 2px;
+  background-color: transparent;
+  color: var(--ink-soft);
+  font-style: italic;
+  font-weight: 400;
+}
+
+/* ---- Editor (BlockNote) context --------------------------------------------
+   The card is shared with the reading view (same classes, same look). The
+   rules below only apply inside the wysiwyg editor, where the question is
+   the block's own inline content and the answer is a nested block group
+   rendered inside the card's slot (`.qa-body`). */
+.md-wysiwyg-body .qa {
+  flex: 1 1 auto;
+  width: 100%;
+  min-width: 0;
+}
+
+.qa-inner,
+.qa-question-wrap {
+  flex: 1 1 auto;
+  width: 100%;
+  min-width: 0;
+}
+
+/* Keeps an empty question clickable: without height, clicks land on the card
+   background where ProseMirror cannot place a caret. */
+.qa-question-wrap {
+  position: relative;
+  min-height: 1.5em;
+}
+
+.qa-question {
+  width: 100%;
+  min-height: 1.5em;
+}
+
+/* Gray hint shown while the question is empty — including while focused, so
+   the caret visibly blinks at the start of the hint. Pinned to the line start
+   with the inherited line-height, it sits exactly on the caret line. */
+.qa-placeholder {
+  position: absolute;
+  left: 0;
+  top: 0;
+  line-height: inherit;
+  color: var(--ink-soft);
+  pointer-events: none;
+  user-select: none;
+  white-space: nowrap;
+}
+
+/* The nested block group holds the card's lines: further question lines, the
+   `qaAnswer` divider (the "Show / Hide answer" row) and the answer lines —
+   laid out flush like a callout's children (no nested indent, no guide). */
+.qa-body > [data-node-view-content-react] > .bn-block-group {
+  margin: 0 !important;
+  padding: 0;
+}
+
+/* The divider block: just the toggle row between the two sections. It is a
+   flex item of BlockNote's `.bn-block-content` (display: flex), so it must
+   claim the full width — otherwise the row's rule has no space to fill. */
+.qa-ans {
+  flex: 1 1 auto;
+  width: 100%;
+  min-width: 0;
+  margin: 6px 0 2px;
+}
+
+/* Section labels ("Que" above the question lines, "Ans" under the toggle row,
+   above the answer lines) head their sections; the rule on the toggle row
+   (below) is what visually separates the two sections while the answer is
+   expanded. */
+.qa-label {
+  flex: 0 0 auto;
+  font-size: 0.8em;
+  font-weight: 600;
+  line-height: 1.4;
+  letter-spacing: 0.02em;
+  /* The card's accent blue — the same color as the "Q1" number in the legend. */
+  color: var(--qa-color);
+  user-select: none;
+}
+
+/* A label that heads its section as a row of its own, spanning the card. */
+.qa-section {
+  display: block;
+  width: 100%;
+  margin-bottom: 2px;
+}
+
+/* "Ans" sits right under the toggle row. */
+.qa-ans .qa-section {
+  margin-top: 4px;
+}
+
+/* While the answer section has no content yet, its (empty) lines show the
+   same hint instead of BlockNote's generic empty-paragraph placeholder —
+   BlockNote injects `content: "…"` on empty paragraphs at runtime; this
+   overrides it for the answer lines (`.qa-ans-empty` is set by the divider
+   while every line after it is empty). */
+.qa
+  .bn-block-outer:has(.qa-ans-empty)
+  ~ .bn-block-outer
+  .bn-block-content:has(.ProseMirror-trailingBreak:only-child)::after {
+  content: 'Type your answer...';
+  font-style: normal;
+  color: var(--ink-soft);
+}
+
+.qa-inner > .qa-expand {
+  margin-top: 6px;
+}
+
+/* Section divider: a rule on the toggle row itself, stretching from the end
+   of its label to the right edge. Only while the answer is expanded (the
+   row's aria-expanded state) — a hidden answer, or no answer yet, shows no
+   line. */
+.qa-expand::after {
+  content: '';
+  flex: 1 1 auto;
+  height: 1px;
+  margin-left: 10px;
+  background: var(--qa-border-color);
+}
+
+.qa-expand:not([aria-expanded='true'])::after {
+  display: none;
+}
+
+/* Answer lines render like any other line in the card — flush, at the same
+   level as the question lines; only the divider row separates the sections. */
+
+/* Collapsed answer: the divider hides every block after it — no space. The
+   caret can still travel into those lines, so the card reveals them on
+   selection. */
+.qa .bn-block-outer:has(.qa-ans-folded) ~ .bn-block-outer {
+  display: none !important;
+}
+
+/* The answer's toggle row (the divider block, or the card's own "Add answer"
+   row while it has no divider yet): "Show answer" / "Add answer" while
+   collapsed, "Hide answer" while expanded. */
+.qa-expand {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  width: 100%;
+  margin-top: 4px;
+  padding: 4px 2px;
+  border: none;
+  border-radius: 6px;
+  background: none;
+  color: var(--ink-soft);
+  font: inherit;
+  font-size: 0.85em;
+  cursor: pointer;
+  transition: color 0.12s ease;
+}
+
+.qa-expand:hover {
+  color: var(--qa-color);
+}
+
+.qa-expand-icon {
+  height: 14px;
+  width: 14px;
+  transition: transform 0.15s ease;
+}
+
+/* Expanded: the chevron flips to point up ("Hide answer"). */
+.qa-expand-icon.open {
+  transform: rotate(180deg);
+}

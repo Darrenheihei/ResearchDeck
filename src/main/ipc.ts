@@ -1,6 +1,7 @@
 import { promises as fsp } from 'node:fs'
-import { resolve, sep } from 'node:path'
-import { dialog, ipcMain } from 'electron'
+import { homedir } from 'node:os'
+import { relative, resolve, sep } from 'node:path'
+import { dialog, ipcMain, shell } from 'electron'
 import type { AppSettings, Result, VaultErrorCode } from '@shared/types'
 import { isTheme, readSettings, writeSettings } from './storage/appSettings'
 import { isValidRelPath } from './storage/sessionStore'
@@ -77,6 +78,78 @@ export function registerIpcHandlers(): void {
     })
   )
 
+  // Overwrite a file inside a registered vault (e.g. Q&A checkbox toggles).
+  ipcMain.handle('vault:writeFile', (_event, payload) =>
+    wrap(async () => {
+      const record = asRecord(payload)
+      const id = asString(record, 'id')
+      const relPath = asString(record, 'relPath')
+      const data = record.data
+      if (!isValidRelPath(relPath))
+        throw new VaultOpError('INVALID_INPUT', 'Invalid vault file path.')
+      if (!(data instanceof Uint8Array))
+        throw new VaultOpError('INVALID_INPUT', 'Missing or invalid "data" in request.')
+      const registry = await readRegistry()
+      const vault = registry.vaults.find((v) => v.id === id)
+      if (!vault) throw new VaultOpError('NOT_REGISTERED', 'Vault not found.')
+      const root = resolve(vault.path)
+      const absPath = resolve(root, relPath)
+      if (!absPath.startsWith(root + sep))
+        throw new VaultOpError('INVALID_INPUT', 'Path escapes the vault root.')
+      await fsp.writeFile(absPath, data)
+      return null
+    })
+  )
+
+  // Resolve a `PDF` frontmatter reference. A file that exists inside the
+  // vault folder maps to { kind: 'vault' } — regardless of whether the
+  // stored reference was written as a vault-relative or an absolute/~ path.
+  // An existing path outside the vault maps to { kind: 'external' };
+  // otherwise { kind: 'missing' }.
+  ipcMain.handle('vault:resolvePdfRef', (_event, payload) =>
+    wrap(async () => {
+      const record = asRecord(payload)
+      const id = asString(record, 'id')
+      const ref = asString(record, 'ref')
+      const registry = await readRegistry()
+      const vault = registry.vaults.find((v) => v.id === id)
+      if (!vault) throw new VaultOpError('NOT_REGISTERED', 'Vault not found.')
+      const root = resolve(vault.path)
+      const looksAbsolute = /^([a-zA-Z]:[\\/]|~|\/)/.test(ref)
+      let candidate: string
+      if (looksAbsolute) {
+        candidate = resolve(ref.startsWith('~') ? homedir() + ref.slice(1) : ref)
+      } else {
+        candidate = resolve(root, ref.replace(/\\/g, '/'))
+        if (!candidate.startsWith(root + sep))
+          throw new VaultOpError('INVALID_INPUT', 'Path escapes the vault root.')
+      }
+      let isFile: boolean
+      try {
+        isFile = (await fsp.stat(candidate)).isFile()
+      } catch {
+        isFile = false
+      }
+      // Explicit containment check: does the existing file live inside the
+      // vault folder? (Not merely whether the path string looked absolute.)
+      if (isFile && candidate.startsWith(root + sep)) {
+        const relPath = relative(root, candidate).split(sep).join('/')
+        return { kind: 'vault', relPath }
+      }
+      if (!isFile) return { kind: 'missing' }
+      return { kind: 'external', absPath: candidate }
+    })
+  )
+
+  // Reveal an absolute path in the OS file manager (Finder/Explorer).
+  ipcMain.handle('vault:revealPath', (_event, payload) =>
+    wrap(async () => {
+      const absPath = asString(asRecord(payload), 'absPath')
+      await shell.showItemInFolder(absPath)
+      return null
+    })
+  )
+
   ipcMain.handle('app:setTheme', (_event, payload) =>
     wrap(async () => {
       const theme = asRecord(payload).theme
@@ -89,6 +162,18 @@ export function registerIpcHandlers(): void {
   )
 
   ipcMain.handle('app:getDefaultVaultParent', () => wrap(getDefaultVaultParent))
+
+  // Open http(s) URLs with the system default browser (never in-app).
+  ipcMain.handle('app:openExternal', (_event, payload) =>
+    wrap(async () => {
+      const url = asString(asRecord(payload), 'url')
+      if (!/^https?:\/\//i.test(url)) {
+        throw new VaultOpError('INVALID_INPUT', 'Only http(s) URLs can be opened.')
+      }
+      await shell.openExternal(url)
+      return null
+    })
+  )
 
   ipcMain.handle('dialog:pickDirectory', async () => {
     const result = await dialog.showOpenDialog({

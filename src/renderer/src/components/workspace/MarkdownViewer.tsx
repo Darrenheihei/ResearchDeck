@@ -1,0 +1,1723 @@
+import { FileWarning, Minus, Plus, X } from 'lucide-react'
+import { useCallback, useEffect, useRef, useState } from 'react'
+import * as pdfjsLib from 'pdfjs-dist'
+import type { PDFDocumentLoadingTask, PDFDocumentProxy } from 'pdfjs-dist'
+import workerUrl from 'pdfjs-dist/build/pdf.worker.min.mjs?url'
+import {
+  getDefaultReactSlashMenuItems,
+  SuggestionMenuController,
+  useCreateBlockNote
+} from '@blocknote/react'
+import { BlockNoteView } from '@blocknote/mantine'
+import '@blocknote/mantine/style.css'
+import {
+  calloutSlashMenuItem,
+  qaSlashMenuItem,
+  bodySchema,
+  calloutsToMarkdown,
+  parseCalloutsFromMarkdown
+} from './markdown/CalloutBlock'
+import { BlockSideMenu } from './markdown/SideMenuOffset'
+import { EditorFormattingToolbar } from './markdown/FormattingToolbar'
+import { setMarkdownHost } from './markdown/host'
+import {
+  handleQaDividerKey,
+  handleQaEmptyQuestionBackspace,
+  onEdgeVisualLine
+} from './markdown/QaBlock'
+import type { QaEditorLike } from './markdown/QaBlock'
+import { useVault } from '../../state/VaultContext'
+import { parseFrontmatter } from './markdown/frontmatter'
+import type { FrontmatterData, FrontmatterValue } from './markdown/frontmatter'
+import { DatePicker } from './markdown/DatePicker'
+import type { PdfRefResolution } from '@shared/types'
+
+pdfjsLib.GlobalWorkerOptions.workerSrc = workerUrl
+
+interface MarkdownViewerProps {
+  vaultId: string
+  relPath: string
+}
+
+interface LoadState {
+  relPath: string
+  frontmatter: FrontmatterData
+  content?: string
+  error?: string
+}
+
+function serializePropertyValue(value: FrontmatterValue): string {
+  return Array.isArray(value) ? value.join(', ') : value
+}
+
+/**
+ * Replace one property's line(s) inside the frontmatter block on disk. Lists
+ * are stored inline (`key: [a, b]`); scalars keep their raw text.
+ */
+async function updateProperty(
+  vaultId: string,
+  relPath: string,
+  key: string,
+  text: string,
+  wasList: boolean
+): Promise<boolean> {
+  const res = await window.api.vault.readFile({ id: vaultId, relPath })
+  if (!res.ok) return false
+  const lines = new TextDecoder('utf-8').decode(res.data).split('\n')
+  if (lines[0]?.trim() !== '---') return false
+  let close = -1
+  for (let i = 1; i < lines.length; i++) {
+    if (lines[i].trim() === '---') {
+      close = i
+      break
+    }
+  }
+  if (close === -1) return false
+
+  const escaped = key.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+  const keyRe = new RegExp(`^${escaped}:`)
+  let start = -1
+  for (let i = 1; i < close; i++) {
+    if (!/^[ \t]/.test(lines[i]) && keyRe.test(lines[i].trimEnd())) {
+      start = i
+      break
+    }
+  }
+  if (start === -1) return false
+
+  // Consume the key line plus any indented continuation (dash-list) lines.
+  let end = start + 1
+  while (end < close && /^[ \t]/.test(lines[end])) end += 1
+
+  const t = text.trim()
+  const line =
+    t === ''
+      ? `${key}: `
+      : wasList
+        ? `${key}: [${t
+            .split(',')
+            .map((v) => v.trim())
+            .filter((v) => v !== '')
+            .join(', ')}]`
+        : `${key}: ${t}`
+  lines.splice(start, end - start, line)
+
+  const write = await window.api.vault.writeFile({
+    id: vaultId,
+    relPath,
+    data: new TextEncoder().encode(lines.join('\n'))
+  })
+  return write.ok
+}
+
+function cleanQuoted(text: string): string {
+  const t = text.trim()
+  if ((t.startsWith('"') && t.endsWith('"')) || (t.startsWith("'") && t.endsWith("'"))) {
+    return t.slice(1, -1)
+  }
+  return t
+}
+
+/**
+ * Normalize the multi-value property blocks (`aliases`, `Categories`) into
+ * the one canonical inline syntax (`key: [a, b]`), so both keys are stored
+ * the same way in the md file. Accepts the raw file text; rewrites the file
+ * when a block uses another shape (dash lists or scalar commas) and returns
+ * the normalized text, or null when nothing needed rewriting.
+ */
+async function normalizeListSyntax(
+  vaultId: string,
+  relPath: string,
+  raw: string
+): Promise<string | null> {
+  const lines = raw.split('\n')
+  if (lines[0]?.trim() !== '---') return null
+  let close = -1
+  for (let i = 1; i < lines.length; i++) {
+    if (lines[i]?.trim() === '---') {
+      close = i
+      break
+    }
+  }
+  if (close === -1) return null
+
+  const updates: Array<{ start: number; end: number; line: string }> = []
+  for (let i = 1; i < close; i++) {
+    const line = lines[i] ?? ''
+    if (/^[ \t]/.test(line)) continue
+    const sep = line.indexOf(':')
+    if (sep === -1) continue
+    const key = line.slice(0, sep).trim()
+    if (!isListKey(key)) continue
+    const value = line.slice(sep + 1).trim()
+    if (value.startsWith('[') && value.endsWith(']')) continue // canonical already
+    const items: string[] = []
+    let end = i + 1
+    if (value === '') {
+      // YAML block list: `key:` followed by indented `- item` lines.
+      while (end < close) {
+        const m = /^[ \t]*-[ \t]?(.*)$/.exec(lines[end] ?? '')
+        if (m === null) break
+        items.push(cleanQuoted(m[1] ?? ''))
+        end += 1
+      }
+    } else {
+      // Scalar with commas: `key: a, b`.
+      for (const part of value.split(',')) {
+        const v = cleanQuoted(part)
+        if (v !== '') items.push(v)
+      }
+    }
+    if (items.length === 0) continue
+    updates.push({ start: i, end, line: `${key}: [${items.join(', ')}]` })
+  }
+  if (updates.length === 0) return null
+
+  for (const u of updates.reverse()) lines.splice(u.start, u.end - u.start, u.line)
+  const out = lines.join('\n')
+  const write = await window.api.vault.writeFile({
+    id: vaultId,
+    relPath,
+    data: new TextEncoder().encode(out)
+  })
+  if (!write.ok) {
+    console.error('[properties] Failed to normalize list syntax:', write.error.message)
+    return null
+  }
+  return out
+}
+
+/**
+ * Replace the note body (everything after the frontmatter block) while
+ * keeping the frontmatter lines untouched. Files without frontmatter are
+ * rewritten as body-only.
+ */
+async function updateBody(vaultId: string, relPath: string, newBody: string): Promise<boolean> {
+  const res = await window.api.vault.readFile({ id: vaultId, relPath })
+  if (!res.ok) return false
+  const lines = new TextDecoder('utf-8').decode(res.data).split('\n')
+  let front: string[] = []
+  if (lines[0]?.trim() === '---') {
+    let close = -1
+    for (let i = 1; i < lines.length; i++) {
+      if (lines[i].trim() === '---') {
+        close = i
+        break
+      }
+    }
+    if (close === -1) return false
+    front = lines.slice(0, close + 1)
+  }
+  const out = [...front, ...newBody.split('\n')].join('\n')
+  const write = await window.api.vault.writeFile({
+    id: vaultId,
+    relPath,
+    data: new TextEncoder().encode(out)
+  })
+  return write.ok
+}
+
+/**
+ * Notion-style always-live editor for the whole note body: a single
+ * BlockNote (ProseMirror/TipTap) block-based WYSIWYG surface — the rendered
+ * content and the editable content are the same thing, so there is no edit
+ * mode at all. Blocks support drag handles, the "/" insert menu and
+ * placeholders natively. Changes auto-save (debounced) as markdown into the
+ * file; the frontmatter block is never touched.
+ */
+function BodyEditor({
+  vaultId,
+  relPath,
+  initial
+}: {
+  vaultId: string
+  relPath: string
+  initial: string
+}): React.JSX.Element {
+  // Freeze the initial markdown at mount so parent re-renders (e.g. after a
+  // property commit) never reset the editor mid-typing.
+  const [initialOnce] = useState(initial)
+  const editor = useCreateBlockNote({ schema: bodySchema }, [initialOnce, relPath])
+  const saveTimerRef = useRef<number | null>(null)
+  const dirtyRef = useRef(false)
+
+  const saveNow = async (): Promise<void> => {
+    if (!dirtyRef.current) return
+    dirtyRef.current = false
+    try {
+      const markdown = await calloutsToMarkdown(editor)
+      const ok = await updateBody(vaultId, relPath, `${markdown}\n`)
+      if (!ok) console.error('[viewer] Failed to save the note body.')
+    } catch (err) {
+      console.error('[viewer] Failed to save the note body:', err)
+      dirtyRef.current = true
+    }
+  }
+
+  const scheduleSave = (): void => {
+    dirtyRef.current = true
+    if (saveTimerRef.current !== null) window.clearTimeout(saveTimerRef.current)
+    saveTimerRef.current = window.setTimeout(() => {
+      saveTimerRef.current = null
+      void saveNow()
+    }, 600)
+  }
+
+  // Load the markdown body into blocks once the editor exists, promoting
+  // `> [!type]` quotes into callout blocks.
+  useEffect(() => {
+    if (editor === undefined) return
+    try {
+      if (initialOnce.trim() === '') return
+      const blocks = parseCalloutsFromMarkdown(editor, initialOnce)
+      if (blocks.length === 0) return
+      editor.replaceBlocks(
+        editor.document,
+        blocks as unknown as Parameters<typeof editor.replaceBlocks>[1]
+      )
+    } catch (err) {
+      console.error('[viewer] Failed to load the note body:', err)
+    }
+  }, [editor, initialOnce])
+
+  // Flush pending changes when the component unmounts (file switch).
+  useEffect(
+    () => () => {
+      if (saveTimerRef.current !== null) {
+        window.clearTimeout(saveTimerRef.current)
+        saveTimerRef.current = null
+      }
+      if (!dirtyRef.current) return
+      void (async (): Promise<void> => {
+        const markdown = await calloutsToMarkdown(editor)
+        void updateBody(vaultId, relPath, `${markdown}\n`)
+      })()
+    },
+    [editor, vaultId, relPath]
+  )
+
+  const theme = document.documentElement.classList.contains('dark') ? 'dark' : 'light'
+
+  // Two default behaviors would convert an empty CALLOUT itself when the
+  // caret is in its body: block-type keyboard shortcuts (⌘⇧7, ⌘⌥C, ...) and
+  // markdown list input rules (typing "1. ", "- ", "[ ] "). A capture-phase
+  // keydown on the editor wrapper runs before the editor's own handlers and
+  // routes both into a nested child instead — Notion-style nesting.
+  const wrapperRef = useRef<HTMLDivElement | null>(null)
+  useEffect(() => {
+    const el = wrapperRef.current
+    if (el === null) return
+    const onKeyDown = (e: KeyboardEvent): void => {
+      // Q&A cards: keyboard flow across the question/answer divider — Enter on
+      // an empty last question line or ArrowDown at its end moves into the
+      // first answer line; ArrowUp at the start of the first answer line moves
+      // back to the last question line; Backspace at the start of the first
+      // answer line steps back into the question; Backspace at the start of an
+      // empty question removes the card (instead of leaving its divider nested
+      // under a plain paragraph). Handled before the editor's own keymap.
+      if (
+        (e.key === 'Enter' ||
+          e.key === 'Backspace' ||
+          e.key === 'ArrowDown' ||
+          e.key === 'ArrowUp') &&
+        !e.metaKey &&
+        !e.ctrlKey &&
+        !e.altKey &&
+        (e.key === 'Enter' || !e.shiftKey)
+      ) {
+        const { $from } = editor.prosemirrorView.state.selection
+        const atStart = $from.parentOffset === 0
+        // "Start/end of the line" for the arrow keys means the first/last
+        // VISUAL line of the block (a wrapped line ends before its text
+        // does): compare the caret's edge with the block content's edge.
+        const visual = editor as unknown as Parameters<typeof onEdgeVisualLine>[0]
+        const atLineEnd =
+          $from.parentOffset === $from.parent.content.size ||
+          (e.key === 'ArrowDown' && onEdgeVisualLine(visual, 'end'))
+        const atLineStart = atStart || (e.key === 'ArrowUp' && onEdgeVisualLine(visual, 'start'))
+        if (
+          e.key === 'Backspace' &&
+          atStart &&
+          handleQaEmptyQuestionBackspace(editor as unknown as QaEditorLike)
+        ) {
+          e.preventDefault()
+          return
+        }
+        if (
+          handleQaDividerKey(
+            editor as unknown as QaEditorLike,
+            e.key,
+            e.key === 'ArrowUp' ? atLineStart : atStart,
+            atLineEnd
+          )
+        ) {
+          e.preventDefault()
+          return
+        }
+      }
+      const current = editor.getTextCursorPosition().block
+      // Callouts and Q&A cards share the nesting behavior below.
+      if (current.type !== 'callout' && current.type !== 'qa') return
+
+      // (a) Block-type shortcuts: drop a fresh child and move the caret into
+      // it, so the default shortcut converts that child.
+      const key = e.key.toLowerCase()
+      const isBlockShortcut =
+        (e.metaKey || e.ctrlKey) &&
+        ((e.altKey && ['0', '1', '2', '3', 'c'].includes(key)) ||
+          (e.shiftKey && ['6', '7', '8', '9'].includes(key)))
+      if (isBlockShortcut) {
+        const inserted = editor.insertBlocks([{ type: 'paragraph' }], current, 'first-child')
+        if (inserted.length > 0) editor.setTextCursorPosition(inserted[0], 'end')
+        return
+      }
+
+      // (b) List input rules typed in the body: "1. ", "- ", "[ ] " followed
+      // by space. The default input rule would convert the callout itself;
+      // instead the marker is consumed and a list item becomes the callout's
+      // first child, with the caret inside it.
+      if (e.key === ' ' && !e.metaKey && !e.ctrlKey && !e.altKey && !e.shiftKey) {
+        const bodyText = (current.content ?? [])
+          .map((item) => (item as { text?: string }).text ?? '')
+          .join('')
+        const trimmed = bodyText.trim()
+        const isNumbered = /^\d+\.$/.test(trimmed)
+        const isBullet = /^[-*+]$/.test(trimmed)
+        const isCheck = /^\[ ?\]$/.test(trimmed)
+        if (isNumbered || isBullet || isCheck) {
+          e.preventDefault()
+          const listType = isNumbered
+            ? 'numberedListItem'
+            : isCheck
+              ? 'checkListItem'
+              : 'bulletListItem'
+          editor.updateBlock(current, { content: [] })
+          const inserted = editor.insertBlocks(
+            [{ type: listType, content: [] }],
+            current,
+            'first-child'
+          )
+          if (inserted.length > 0) editor.setTextCursorPosition(inserted[0], 'end')
+        }
+      }
+    }
+    el.addEventListener('keydown', onKeyDown, true)
+    return () => el.removeEventListener('keydown', onKeyDown, true)
+  }, [editor])
+
+  // The `/` menu: BlockNote's defaults plus the callout and Q&A blocks. They
+  // are spliced in right after the defaults' own "Advanced" items — group
+  // headings render per contiguous run, so appending them at the end would
+  // produce a second, duplicate "Advanced" heading. Each item also gets a
+  // gray syntax hint (its markdown trigger) shown on the right edge.
+  const SYNTAX_BADGES: Array<[RegExp, string]> = [
+    [/^heading 1$/, '#'],
+    [/^heading 2$/, '##'],
+    [/^heading 3$/, '###'],
+    [/^bullet list$/, '-'],
+    [/^numbered list$/, '1.'],
+    [/^check ?list$|^to-?do list$/, '[ ]'],
+    [/^toggle list$/, '»'],
+    [/^quote$/, '>'],
+    [/^code block$/, '```'],
+    [/^divider$/, '---'],
+    [/^callout$/, '> [!note]']
+  ]
+  const slashItems = (() => {
+    const defaults = getDefaultReactSlashMenuItems(editor)
+    const custom = [calloutSlashMenuItem(editor), qaSlashMenuItem(editor)]
+    const lastAdvanced = defaults.reduce(
+      (last, item, index) => (item.group === 'Advanced' ? index : last),
+      -1
+    )
+    const items =
+      lastAdvanced === -1
+        ? [...defaults, ...custom]
+        : [...defaults.slice(0, lastAdvanced + 1), ...custom, ...defaults.slice(lastAdvanced + 1)]
+    return items.map((item) => {
+      const badge = SYNTAX_BADGES.find(([pattern]) => pattern.test(item.title.toLowerCase()))?.[1]
+      const withBadge = badge === undefined ? item : { ...item, badge }
+      // Notion behavior: a block inserted while the caret is in a callout's
+      // or Q&A card's own body becomes its FIRST CHILD, not a sibling outside
+      // it. The suggestion menu deletes the `/query` text before invoking
+      // onItemClick, so it is safe to move the caret into a fresh child
+      // here — the original handler then converts that empty paragraph
+      // into the chosen block type, inside the card.
+      return {
+        ...withBadge,
+        onItemClick: () => {
+          const current = editor.getTextCursorPosition().block
+          if (current.type === 'callout' || current.type === 'qa') {
+            const inserted = editor.insertBlocks([{ type: 'paragraph' }], current, 'first-child')
+            if (inserted.length > 0) editor.setTextCursorPosition(inserted[0], 'end')
+          }
+          withBadge.onItemClick()
+        }
+      }
+    })
+  })()
+
+  return (
+    <div ref={wrapperRef} className="md-wysiwyg-body">
+      <BlockNoteView
+        editor={editor}
+        theme={theme}
+        slashMenu={false}
+        // The formatting toolbar is rendered below with the complete set of
+        // inline formats (the default lacks inline code, clear-format and
+        // separate color buttons).
+        formattingToolbar={false}
+        // The side menu is rendered below with a heading-aware handle offset.
+        sideMenu={false}
+        onChange={() => {
+          scheduleSave()
+        }}
+      >
+        <EditorFormattingToolbar />
+        <BlockSideMenu />
+        <SuggestionMenuController
+          triggerCharacter="/"
+          getItems={async (query) => {
+            // The controller hands us the raw query and expects us to
+            // narrow the list: match title, aliases and subtext.
+            const q = query.trim().toLowerCase()
+            if (q === '') return slashItems
+            return slashItems.filter(
+              (item) =>
+                item.title.toLowerCase().includes(q) ||
+                (item.aliases?.some((alias) => alias.toLowerCase().includes(q)) ?? false) ||
+                (item.subtext?.toLowerCase().includes(q) ?? false)
+            )
+          }}
+        />
+      </BlockNoteView>
+    </div>
+  )
+}
+
+function isPdfKey(key: string): boolean {
+  return key.toLowerCase() === 'pdf'
+}
+
+/** Floating Cmd-hover preview: zoomable mini viewer over all pages (pdf.js). */
+function PdfPreviewPopover({
+  vaultId,
+  resolved,
+  rect,
+  onReveal,
+  onMouseEnter,
+  onMouseLeave
+}: {
+  vaultId: string
+  resolved: PdfRefResolution
+  rect: DOMRect
+  onReveal: () => void
+  onMouseEnter: () => void
+  onMouseLeave: () => void
+}): React.JSX.Element {
+  const pagesRef = useRef<HTMLDivElement | null>(null)
+  const docRef = useRef<PDFDocumentProxy | null>(null)
+  const docTaskRef = useRef<PDFDocumentLoadingTask | null>(null)
+  const zoomRef = useRef(1)
+  const crispTimerRef = useRef<number | null>(null)
+  const [zoom, setZoom] = useState(1)
+  const width = 480
+  const height = 340
+  // Vault files preview via pdf.js; external/missing refs show a notice.
+  const relPath = resolved.kind === 'vault' ? resolved.relPath : ''
+  const left = Math.max(8, Math.min(rect.left, window.innerWidth - width - 8))
+  const top =
+    rect.bottom + height + 8 > window.innerHeight
+      ? Math.max(8, rect.top - height - 8)
+      : rect.bottom + 8
+
+  // Renders one page into its canvas (creating it if needed) at displayWidth,
+  // using the device pixel ratio for crisp output.
+  const renderPage = async (
+    doc: PDFDocumentProxy,
+    n: number,
+    container: HTMLDivElement,
+    displayWidth: number
+  ): Promise<void> => {
+    const page = await doc.getPage(n)
+    const unit = page.getViewport({ scale: 1 })
+    const viewport = page.getViewport({ scale: displayWidth / unit.width })
+    let canvas = container.querySelector<HTMLCanvasElement>(`canvas[data-page="${n}"]`)
+    if (canvas === null) {
+      canvas = document.createElement('canvas')
+      canvas.dataset.page = String(n)
+      canvas.className = 'md-pdf-preview-page'
+      container.appendChild(canvas)
+    }
+    // Remember the zoom-1 display width (the same base a full re-render
+    // uses) so instant rescaling lands exactly where the crisp render will.
+    canvas.dataset.unitWidth = String(Math.floor(width - 24))
+    const dpr = window.devicePixelRatio || 1
+    canvas.width = Math.floor(viewport.width * dpr)
+    canvas.height = Math.floor(viewport.height * dpr)
+    canvas.style.width = `${Math.floor(viewport.width)}px`
+    canvas.style.height = `${Math.floor(viewport.height)}px`
+    const ctx = canvas.getContext('2d')
+    if (ctx === null) return
+    ctx.scale(dpr, dpr)
+    await page.render({ canvas, canvasContext: ctx, viewport }).promise
+  }
+
+  // Load the document, then build all page canvases once. Zoom changes do
+  // NOT rebuild — the effects below rescale the existing canvases live and
+  // re-render them crisply after the gesture settles.
+  useEffect(() => {
+    if (resolved.kind !== 'vault') return
+    let cancelled = false
+    const build = async (): Promise<void> => {
+      const container = pagesRef.current
+      if (container === null) return
+      container.innerHTML = ''
+      docRef.current = null
+      try {
+        const res = await window.api.vault.readFile({ id: vaultId, relPath })
+        if (!res.ok) throw new Error(res.error.message)
+        const task = pdfjsLib.getDocument({ data: new Uint8Array(res.data) })
+        docTaskRef.current = task
+        const doc = await task.promise
+        if (cancelled) {
+          await task.destroy()
+          return
+        }
+        // Keep the parsed document around so live zoom re-renders don't
+        // have to re-read and re-parse the file.
+        docRef.current = doc
+        for (let n = 1; n <= doc.numPages; n++) {
+          if (cancelled) return
+          await renderPage(doc, n, container, (width - 24) * zoomRef.current)
+        }
+      } catch (err) {
+        if (!cancelled) console.error('[properties] PDF preview failed:', err)
+      }
+    }
+    void build()
+    return () => {
+      cancelled = true
+      docRef.current = null
+      const t = docTaskRef.current
+      docTaskRef.current = null
+      if (t !== null) void t.destroy()
+    }
+  }, [relPath, resolved, vaultId])
+
+  // Ctrl/⌘ + mouse wheel (trackpad pinch) zooms; a plain two-finger wheel
+  // scrolls the pages.
+  useEffect(() => {
+    const container = pagesRef.current
+    if (container === null) return
+    const onWheel = (e: WheelEvent): void => {
+      if (!e.ctrlKey && !e.metaKey) return
+      e.preventDefault()
+      // Damped, proportional zoom — trackpads fire many small events per
+      // gesture, so scale by deltaY (capped per event) like the main viewer.
+      const delta = Math.max(-40, Math.min(40, e.deltaY))
+      setZoom((z) => Math.min(4, Math.max(0.4, z * Math.exp(-delta * 0.004))))
+    }
+    container.addEventListener('wheel', onWheel, { passive: false })
+    return () => container.removeEventListener('wheel', onWheel)
+  }, [])
+
+  // Zoom changes: rescale the existing canvases instantly (the old bitmap
+  // stays visible, CSS-scaled), then re-render them crisply once the gesture
+  // settles — pages remain visible throughout the whole zoom gesture.
+  useEffect(() => {
+    if (resolved.kind !== 'vault') return
+    zoomRef.current = zoom
+    const container = pagesRef.current
+    if (container === null) return
+    for (const canvas of Array.from(
+      container.querySelectorAll<HTMLCanvasElement>('canvas[data-page]')
+    )) {
+      const unitWidth = Number(canvas.dataset.unitWidth ?? 0)
+      if (unitWidth <= 0) continue
+      canvas.style.width = `${Math.floor(unitWidth * zoom)}px`
+      // Drop the inline height from the render-time scale so the canvas
+      // keeps its bitmap aspect while rescaling.
+      canvas.style.height = 'auto'
+    }
+
+    if (crispTimerRef.current !== null) window.clearTimeout(crispTimerRef.current)
+    crispTimerRef.current = window.setTimeout(() => {
+      crispTimerRef.current = null
+      const doc = docRef.current
+      const container = pagesRef.current
+      if (doc === null || container === null) return
+      void (async () => {
+        try {
+          for (let n = 1; n <= doc.numPages; n++) {
+            await renderPage(doc, n, container, (width - 24) * zoomRef.current)
+          }
+        } catch (err) {
+          console.error('[properties] PDF preview failed:', err)
+        }
+      })()
+    }, 250)
+  }, [relPath, resolved, zoom])
+
+  return (
+    <div
+      className="md-pdf-preview"
+      style={{ left, top, width, height }}
+      onMouseEnter={onMouseEnter}
+      onMouseLeave={onMouseLeave}
+    >
+      {resolved.kind !== 'vault' ? (
+        // Files outside the vault (or missing) can't be rendered by the
+        // pdf.js reader — explain and point at the OS file manager.
+        <div className="md-pdf-preview-note">
+          <FileWarning className="md-pdf-preview-note-icon" />
+          <p>
+            {resolved.kind === 'external'
+              ? 'This PDF couldn\u2019t be previewed as it is not stored in the vault.'
+              : 'This PDF couldn\u2019t be previewed \u2014 the file could not be found.'}
+          </p>
+          {resolved.kind === 'external' && (
+            <button type="button" className="md-pdf-preview-note-link" onClick={onReveal}>
+              Click to see it in Finder / File Explorer
+            </button>
+          )}
+        </div>
+      ) : (
+        <>
+          <div className="md-pdf-preview-bar">
+            <button
+              type="button"
+              className="md-pdf-preview-btn"
+              title="Zoom out"
+              onClick={() => {
+                setZoom((z) => zoomStepOut(z))
+              }}
+            >
+              <Minus className="md-pdf-preview-btn-icon" />
+            </button>
+            <span className="md-pdf-preview-zoom">{Math.round(zoom * 100)}%</span>
+            <button
+              type="button"
+              className="md-pdf-preview-btn"
+              title="Zoom in"
+              onClick={() => {
+                setZoom((z) => zoomStepIn(z))
+              }}
+            >
+              <Plus className="md-pdf-preview-btn-icon" />
+            </button>
+          </div>
+          <div ref={pagesRef} className="md-pdf-preview-pages" />
+        </>
+      )}
+    </div>
+  )
+}
+
+function isUrlValue(value: string): boolean {
+  return /^https?:\/\//i.test(value.trim())
+}
+
+const ZOOM_MIN = 0.4
+const ZOOM_MAX = 4
+
+function zoomStepIn(zoom: number): number {
+  return Math.min(ZOOM_MAX, zoom * 1.25)
+}
+
+function zoomStepOut(zoom: number): number {
+  return Math.max(ZOOM_MIN, zoom / 1.25)
+}
+
+/** Fields rendered as a 5-star rating widget instead of a text value. */
+function isRatingKey(key: string): boolean {
+  const k = key.toLowerCase()
+  return k === 'familiarity' || k === 'rating'
+}
+
+/** Multi-value fields rendered as individually editable chips. */
+function isListKey(key: string): boolean {
+  const k = key.toLowerCase()
+  return k === 'aliases' || k === 'categories'
+}
+
+/** Fields edited with a native date picker (`Published Date`). */
+function isDateKey(key: string): boolean {
+  return key.toLowerCase() === 'published date'
+}
+
+/** Best-effort conversion of a stored value to the YYYY-MM-DD input format. */
+function toDateInputValue(text: string): string {
+  const t = text.trim()
+  if (/^\d{4}-\d{2}-\d{2}$/.test(t)) return t
+  const parsed = new Date(t)
+  if (Number.isNaN(parsed.getTime())) return ''
+  const y = parsed.getFullYear()
+  const m = String(parsed.getMonth() + 1).padStart(2, '0')
+  const d = String(parsed.getDate()).padStart(2, '0')
+  return `${y}-${m}-${d}`
+}
+
+/** Convert an ISO date (YYYY-MM-DD) to the dd/mm/yyyy edit format. */
+function isoToDdMmYyyy(iso: string): string {
+  const parts = /^(\d{4})-(\d{2})-(\d{2})$/.exec(iso.trim())
+  if (parts === null) return ''
+  return `${parts[3]}/${parts[2]}/${parts[1]}`
+}
+
+/** Parse a typed dd/mm/yyyy string into YYYY-MM-DD (null if not a real date). */
+function parseDdMmYyyy(text: string): string | null {
+  const parts = /^(\d{1,2})\/(\d{1,2})\/(\d{4})$/.exec(text.trim())
+  if (parts === null) return null
+  const day = Number(parts[1])
+  const month = Number(parts[2])
+  const year = Number(parts[3])
+  const d = new Date(2000, month - 1, day)
+  d.setFullYear(year)
+  if (d.getDate() !== day || d.getMonth() !== month - 1) return null
+  return `${year}-${String(month).padStart(2, '0')}-${String(day).padStart(2, '0')}`
+}
+
+/** The rating scale runs 0–`RATING_MAX` in half-star steps. */
+const RATING_MAX = 5
+
+/** Snap a stored rating to the half-star scale (0 when unreadable). */
+function toRating(text: string): number {
+  const n = Number.parseFloat(text)
+  if (Number.isNaN(n)) return 0
+  return Math.min(RATING_MAX, Math.max(0, Math.round(n * 2) / 2))
+}
+
+/**
+ * The half-star a pointer event aims at inside star `n`: its left half rates
+ * `n - 0.5`, its right half `n`. Measured from the button's own box (the glyph
+ * layers are pointer-events: none).
+ */
+function ratingAt(e: React.MouseEvent<HTMLButtonElement>, n: number): number {
+  const rect = e.currentTarget.getBoundingClientRect()
+  return e.clientX - rect.left < rect.width / 2 ? n - 0.5 : n
+}
+
+/** A click's target rating. A keyboard-triggered click (`detail` 0 — the
+ * click count, which is also 0 on mousemove, so only meaningful here) has no
+ * pointer position and rates the full star. */
+function clickedRating(e: React.MouseEvent<HTMLButtonElement>, n: number): number {
+  return e.detail === 0 ? n : ratingAt(e, n)
+}
+
+/** One star: the empty glyph underneath, the filled glyph clipped over the
+ * `solid` share of its width (a half star = its left half) and the hover
+ * `ghost` share next to it — all the same ⭐ glyph, so every state is the
+ * same size. `solid` and `ghost` are 0, 0.5 or 1 (ghost ≤ 1 − solid). */
+function RatingStar({
+  n,
+  solid,
+  ghost,
+  onHover,
+  onRate
+}: {
+  n: number
+  solid: number
+  ghost: number
+  onHover: (rating: number) => void
+  onRate: (rating: number) => void
+}): React.JSX.Element {
+  const left = solid * 100
+  const right = (1 - solid - ghost) * 100
+  return (
+    <button
+      type="button"
+      className="md-rating-star"
+      title={`${n - 0.5} or ${n}`}
+      aria-label={`Rate ${n} out of 5`}
+      aria-pressed={solid === 1}
+      onMouseEnter={(e): void => onHover(ratingAt(e, n))}
+      onMouseMove={(e): void => onHover(ratingAt(e, n))}
+      onClick={(e): void => onRate(clickedRating(e, n))}
+    >
+      <span className="md-rating-star-base">⭐</span>
+      {solid > 0 && (
+        <span className="md-rating-star-layer" style={{ clipPath: `inset(0 ${100 - left}% 0 0)` }}>
+          ⭐
+        </span>
+      )}
+      {ghost > 0 && (
+        <span
+          className="md-rating-star-layer ghost"
+          style={{ clipPath: `inset(0 ${right}% 0 ${left}%)` }}
+        >
+          ⭐
+        </span>
+      )}
+    </button>
+  )
+}
+
+function RatingStars({
+  value,
+  pending,
+  onRate
+}: {
+  value: number
+  pending: boolean
+  onRate: (rating: number) => void
+}): React.JSX.Element {
+  const [hover, setHover] = useState(0)
+  // While hovering, the previewed rating renders as semi-transparent ghosts.
+
+  // Hover preview: the kept part stays solid (⭐); the part the hover would
+  // ADD or REMOVE renders as semi-transparent ghosts; the rest is empty (the
+  // same ⭐ glyph, desaturated) — all in half-star steps.
+  const target = hover === 0 ? value : hover
+  const kept = Math.min(target, value)
+  const max = Math.max(target, value)
+
+  return (
+    <div
+      className={pending ? 'md-rating pending' : 'md-rating'}
+      onMouseLeave={(): void => setHover(0)}
+    >
+      {Array.from({ length: RATING_MAX }, (_, index) => index + 1).map((n) => {
+        const solid = Math.min(1, Math.max(0, kept - (n - 1)))
+        const ghost = Math.min(1, Math.max(0, max - (n - 1))) - solid
+        return (
+          <RatingStar
+            key={n}
+            n={n}
+            solid={solid}
+            ghost={ghost}
+            onHover={setHover}
+            onRate={onRate}
+          />
+        )
+      })}
+    </div>
+  )
+}
+
+function PropertyRow({
+  entryKey,
+  value,
+  pending,
+  onCommit,
+  onOpenPdf,
+  vaultId
+}: {
+  entryKey: string
+  value: FrontmatterValue
+  pending: boolean
+  onCommit: (key: string, text: string, wasList: boolean) => void
+  onOpenPdf: (ref: string) => void
+  vaultId: string
+}): React.JSX.Element {
+  const isPdf = isPdfKey(entryKey)
+  const serialized = serializePropertyValue(value)
+  const [editing, setEditing] = useState(false)
+  const [draft, setDraft] = useState(serialized)
+  const [editIndex, setEditIndex] = useState<number | null>(null)
+  const [syncedFrom, setSyncedFrom] = useState(serialized)
+  const [dragOver, setDragOver] = useState(false)
+  const [previewRect, setPreviewRect] = useState<DOMRect | null>(null)
+  const [previewKind, setPreviewKind] = useState<PdfRefResolution | null>(null)
+  const [dateRect, setDateRect] = useState<DOMRect | null>(null)
+  const [hovering, setHovering] = useState(false)
+  const [previewOpen, setPreviewOpen] = useState(false)
+  const [cmdDown, setCmdDown] = useState(false)
+  const cancelRef = useRef(false)
+  const inputRef = useRef<HTMLTextAreaElement | null>(null)
+  const dateInputRef = useRef<HTMLInputElement | null>(null)
+  const listInputRef = useRef<HTMLInputElement | null>(null)
+  const rowRef = useRef<HTMLDivElement | null>(null)
+  const hideTimer = useRef<number | null>(null)
+
+  // Keep chip inputs sized to exactly their text (plus padding) so the pill
+  // grows in step with typing instead of jumping ahead of it.
+  const measureCtxRef = useRef<CanvasRenderingContext2D | null>(null)
+  useEffect(() => {
+    if (!editing || !isListKey(entryKey)) return
+    const el = listInputRef.current
+    if (el === null) return
+    const style = window.getComputedStyle(el)
+    const ctx =
+      measureCtxRef.current ??
+      (measureCtxRef.current = document.createElement('canvas').getContext('2d'))
+    if (ctx === null) return
+    ctx.font = `${style.fontWeight} ${style.fontSize} ${style.fontFamily}`
+    const text = el.value !== '' ? el.value : el.placeholder
+    const padding = Number.parseFloat(style.paddingLeft) + Number.parseFloat(style.paddingRight)
+    el.style.width = `${Math.ceil(ctx.measureText(text).width + padding + 2)}px`
+  }, [editing, draft, editIndex, entryKey])
+
+  const cancelHide = (): void => {
+    if (hideTimer.current !== null) {
+      window.clearTimeout(hideTimer.current)
+      hideTimer.current = null
+    }
+  }
+
+  // Hiding is delayed so the pointer can travel from the link into the
+  // preview popover without it flickering away.
+  const scheduleHide = (): void => {
+    cancelHide()
+    hideTimer.current = window.setTimeout(() => {
+      hideTimer.current = null
+      setHovering(false)
+      setPreviewOpen(false)
+      setPreviewKind(null)
+      setPreviewRect(null)
+    }, 150)
+  }
+
+  // Opens the preview popover: the main process resolves the reference
+  // authoritatively (vault / external / missing) before content is shown.
+  const openPreview = useCallback(
+    (rect: DOMRect): void => {
+      setPreviewRect(rect)
+      setPreviewOpen(true)
+      setPreviewKind(null)
+      void window.api.vault
+        .resolvePdfRef({ id: vaultId, ref: serialized })
+        .then((res) => {
+          setPreviewKind(res.ok ? res.data : { kind: 'missing' })
+        })
+        .catch(() => {
+          setPreviewKind({ kind: 'missing' })
+        })
+    },
+    [serialized, vaultId]
+  )
+
+  // Cmd-hover preview: opens while hovering with ⌘ held (either press
+  // order), then stays open while the link or the preview itself is hovered
+  // — even after ⌘ is released. Vault/external classification comes from
+  // the `resolvePdfRef` handler, not from string heuristics.
+
+  useEffect(() => {
+    const down = (e: KeyboardEvent): void => {
+      if (e.key !== 'Meta') return
+      setCmdDown(true)
+      if (hovering && previewRect !== null) openPreview(previewRect)
+    }
+    const up = (e: KeyboardEvent): void => {
+      if (e.key === 'Meta') setCmdDown(false)
+    }
+    window.addEventListener('keydown', down)
+    window.addEventListener('keyup', up)
+    return () => {
+      window.removeEventListener('keydown', down)
+      window.removeEventListener('keyup', up)
+    }
+  }, [hovering, openPreview, previewRect])
+
+  // Re-sync the draft whenever the file (and thus the value) changes.
+  if (serialized !== syncedFrom) {
+    setSyncedFrom(serialized)
+    setDraft(serialized)
+  }
+
+  useEffect(() => {
+    if (!editing) return
+    if (isDateKey(entryKey)) {
+      dateInputRef.current?.focus()
+      return
+    }
+    if (isListKey(entryKey)) {
+      listInputRef.current?.focus()
+      return
+    }
+    inputRef.current?.focus()
+  }, [editing, entryKey])
+
+  useEffect(() => {
+    const down = (e: KeyboardEvent): void => {
+      if (e.key === 'Meta') setCmdDown(true)
+    }
+    const up = (e: KeyboardEvent): void => {
+      if (e.key === 'Meta') setCmdDown(false)
+    }
+    window.addEventListener('keydown', down)
+    window.addEventListener('keyup', up)
+    return () => {
+      window.removeEventListener('keydown', down)
+      window.removeEventListener('keyup', up)
+    }
+  }, [])
+
+  // Auto-grow the textarea to fit its content while editing.
+  useEffect(() => {
+    if (editing && inputRef.current) {
+      inputRef.current.style.height = `${inputRef.current.scrollHeight}px`
+    }
+  }, [editing, draft])
+
+  const commit = (): void => {
+    if (cancelRef.current) {
+      cancelRef.current = false
+      setDraft(serialized)
+      setEditing(false)
+      return
+    }
+    // Values are stored on a single YAML line — soft line breaks collapse.
+    const text = draft.replace(/\s*\n\s*/g, ' ').trim()
+    if (text === serialized.trim()) {
+      setEditing(false)
+      return
+    }
+    onCommit(entryKey, text, Array.isArray(value))
+    setEditing(false)
+  }
+
+  const startEditing = (): void => {
+    if (editing) return
+    setDraft(isDateKey(entryKey) ? isoToDdMmYyyy(toDateInputValue(serialized)) : serialized)
+    setEditing(true)
+  }
+
+  const openExternal = (url: string): void => {
+    void window.api.app.openExternal({ url }).catch((err) => {
+      console.error('[properties] Failed to open the URL:', err)
+    })
+  }
+
+  // Clicking anywhere in the row enters edit mode (URL links stop propagation
+  // so they open the page instead).
+  const rowClick = (): void => {
+    if (editing || isRatingKey(entryKey)) return
+    if (isDateKey(entryKey)) {
+      setDateRect(rowRef.current?.getBoundingClientRect() ?? null)
+    }
+    startEditing()
+  }
+
+  // Rating fields (`Familiarity`, `Rating`) use the star widget instead of a
+  // text value — clicking a star commits (its left half = n − 0.5), the X
+  // clears the rating.
+  if (isRatingKey(entryKey)) {
+    return (
+      <div className="md-property md-property-rating">
+        <span className="md-property-key">{entryKey}</span>
+        <div className="md-property-values">
+          <RatingStars
+            value={toRating(serialized)}
+            pending={pending}
+            onRate={(n) => onCommit(entryKey, String(n), false)}
+          />
+          <button
+            type="button"
+            className="md-property-clear"
+            title="Clear rating"
+            aria-label="Clear rating"
+            onClick={() => onCommit(entryKey, '', false)}
+          >
+            <X className="md-property-clear-icon" />
+          </button>
+        </div>
+      </div>
+    )
+  }
+
+  // Multi-value fields (`aliases`, `Categories`): chips where clicking the
+  // row adds a value, clicking a chip edits it, and hovering a chip reveals
+  // a delete cross.
+  if (isListKey(entryKey)) {
+    const items = Array.isArray(value)
+      ? value
+      : serialized.trim() === ''
+        ? []
+        : serialized
+            .split(',')
+            .map((v) => v.trim())
+            .filter((v) => v !== '')
+    const commitListEdit = (): void => {
+      const next = [...items]
+      const text = draft.trim()
+      if (text === '') {
+        setEditing(false)
+        setEditIndex(null)
+        return
+      }
+      if (editIndex === null) {
+        if (!next.includes(text)) next.push(text)
+      } else if (editIndex < next.length) {
+        next[editIndex] = text
+      }
+      const joined = next.filter((v) => v !== '').join(', ')
+      if (joined !== serialized.trim()) onCommit(entryKey, joined, true)
+      setEditing(false)
+      setEditIndex(null)
+    }
+    const startAdd = (): void => {
+      if (editing) return
+      setDraft('')
+      setEditIndex(null)
+      setEditing(true)
+    }
+    return (
+      <div
+        className="md-property"
+        onClick={() => {
+          if (editing) return
+          startAdd()
+        }}
+      >
+        <span className="md-property-key">{entryKey}</span>
+        <div className="md-property-values">
+          {items.map((item, i) =>
+            editing && editIndex === i ? (
+              <input
+                key={`${entryKey}-${item}-${i}-edit`}
+                ref={listInputRef}
+                type="text"
+                className={pending ? 'md-property-chip-input pending' : 'md-property-chip-input'}
+                value={draft}
+                spellCheck={false}
+                aria-label={`Value of ${entryKey}`}
+                onChange={(e) => {
+                  setDraft(e.target.value)
+                }}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter') {
+                    e.preventDefault()
+                    commitListEdit()
+                  }
+                  if (e.key === 'Escape') {
+                    setEditing(false)
+                    setEditIndex(null)
+                  }
+                }}
+                onBlur={commitListEdit}
+              />
+            ) : (
+              <span
+                key={`${entryKey}-${item}-${i}`}
+                className="md-property-chip md-property-chip-editable"
+                title="Click to edit"
+                onClick={(e) => {
+                  e.stopPropagation()
+                  if (editing) return
+                  setDraft(item)
+                  setEditIndex(i)
+                  setEditing(true)
+                }}
+              >
+                {item}
+                <button
+                  type="button"
+                  className="md-property-chip-clear"
+                  title="Delete value"
+                  aria-label={`Delete ${item}`}
+                  onClick={(e) => {
+                    e.stopPropagation()
+                    const next = items.filter((_, idx) => idx !== i)
+                    onCommit(entryKey, next.filter((v) => v !== '').join(', '), true)
+                  }}
+                >
+                  <X className="md-property-chip-clear-icon" />
+                </button>
+              </span>
+            )
+          )}
+          {editing ? (
+            editIndex === null ? (
+              <input
+                key={`${entryKey}-add`}
+                ref={listInputRef}
+                type="text"
+                className={pending ? 'md-property-add-input pending' : 'md-property-add-input'}
+                value={draft}
+                placeholder="new value"
+                spellCheck={false}
+                aria-label={`Value of ${entryKey}`}
+                onChange={(e) => {
+                  setDraft(e.target.value)
+                }}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter') {
+                    e.preventDefault()
+                    commitListEdit()
+                  }
+                  if (e.key === 'Escape') {
+                    setEditing(false)
+                    setEditIndex(null)
+                  }
+                }}
+                onBlur={commitListEdit}
+              />
+            ) : null
+          ) : (
+            <button
+              type="button"
+              className="md-property-add"
+              title="Add value"
+              onClick={(e) => {
+                e.stopPropagation()
+                startAdd()
+              }}
+            >
+              + add
+            </button>
+          )}
+        </div>
+      </div>
+    )
+  }
+
+  const scalarDisplay = (
+    text: string,
+    reactKey: string,
+    onOpen?: (value: string) => void
+  ): React.ReactNode => {
+    const t = text.trim()
+    if (t === '') {
+      return (
+        <button
+          key={reactKey}
+          type="button"
+          className="md-property-value md-property-editable"
+          title="Click to edit"
+          onClick={startEditing}
+        >
+          <span className="md-property-empty">—</span>
+        </button>
+      )
+    }
+    if (isUrlValue(t)) {
+      return (
+        <a
+          key={reactKey}
+          className="md-property-link"
+          href={t}
+          title={t}
+          onClick={(e) => {
+            e.preventDefault()
+            e.stopPropagation()
+            openExternal(t)
+          }}
+        >
+          {text}
+        </a>
+      )
+    }
+    if (onOpen !== undefined) {
+      return (
+        <button
+          key={reactKey}
+          type="button"
+          className="md-property-link md-property-value"
+          title={t}
+          onClick={(e) => {
+            e.stopPropagation()
+            onOpen(t)
+          }}
+        >
+          {text}
+        </button>
+      )
+    }
+    return (
+      <button
+        key={reactKey}
+        type="button"
+        className="md-property-value md-property-editable"
+        title="Click to edit"
+        onClick={startEditing}
+      >
+        {text}
+      </button>
+    )
+  }
+
+  return (
+    <div
+      ref={rowRef}
+      className={dragOver && isPdf ? 'md-property dragover' : 'md-property'}
+      onClick={rowClick}
+      onDragOver={(e) => {
+        if (!isPdf) return
+        const canDrop =
+          e.dataTransfer.types.includes('application/x-rd-vault-path') ||
+          e.dataTransfer.types.includes('Files')
+        if (!canDrop) return
+        e.preventDefault()
+        e.dataTransfer.dropEffect = 'copy'
+        if (!dragOver) setDragOver(true)
+      }}
+      onDragLeave={(e) => {
+        if (!isPdf) return
+        if (!e.dataTransfer.types.includes('application/x-rd-vault-path')) return
+        setDragOver(false)
+      }}
+      onDrop={(e) => {
+        if (!isPdf) return
+        e.preventDefault()
+        setDragOver(false)
+        if (e.dataTransfer.types.includes('application/x-rd-vault-path')) {
+          const ref = e.dataTransfer.getData('application/x-rd-vault-path')
+          if (ref !== '') onCommit(entryKey, ref, false)
+          return
+        }
+        // OS file drag (file outside the vault): store its absolute path.
+        const file = e.dataTransfer.files[0]
+        if (file !== undefined) {
+          const absPath = window.fileBridge.getPathForFile(file)
+          if (absPath !== '') onCommit(entryKey, absPath, false)
+        }
+      }}
+    >
+      <span className="md-property-key">{entryKey}</span>
+      <div className="md-property-values">
+        {editing && isDateKey(entryKey) ? (
+          <>
+            <input
+              ref={dateInputRef}
+              type="text"
+              className={
+                pending
+                  ? 'md-property-input md-property-date-input pending'
+                  : 'md-property-input md-property-date-input'
+              }
+              value={draft}
+              placeholder="dd/mm/yyyy"
+              spellCheck={false}
+              aria-label={`Value of ${entryKey}`}
+              onChange={(e) => {
+                setDraft(e.target.value)
+              }}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter') {
+                  e.preventDefault()
+                  const iso = parseDdMmYyyy(draft)
+                  if (iso !== null && iso !== toDateInputValue(serialized)) {
+                    onCommit(entryKey, iso, false)
+                  }
+                  setEditing(false)
+                  setDateRect(null)
+                }
+                if (e.key === 'Escape') {
+                  setEditing(false)
+                  setDateRect(null)
+                }
+              }}
+            />
+            {dateRect !== null && (
+              <DatePicker
+                value={parseDdMmYyyy(draft) ?? toDateInputValue(serialized)}
+                rect={dateRect}
+                onPick={(iso) => {
+                  onCommit(entryKey, iso, false)
+                  setEditing(false)
+                  setDateRect(null)
+                }}
+                onClose={() => {
+                  setEditing(false)
+                  setDateRect(null)
+                }}
+              />
+            )}
+          </>
+        ) : editing ? (
+          <textarea
+            ref={inputRef}
+            rows={1}
+            className={pending ? 'md-property-input pending' : 'md-property-input'}
+            value={draft}
+            spellCheck={false}
+            aria-label={`Value of ${entryKey}`}
+            onChange={(e) => setDraft(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === 'Enter' && !e.shiftKey) {
+                e.preventDefault()
+                ;(e.target as HTMLTextAreaElement).blur()
+              }
+              if (e.key === 'Escape') {
+                cancelRef.current = true
+                setDraft(serialized)
+                setEditing(false)
+              }
+            }}
+            onBlur={commit}
+          />
+        ) : isPdf && !Array.isArray(value) ? (
+          (() => {
+            // Obsidian `[[value|alias]]` convention: the full path is kept as
+            // the stored value, but only the file name is displayed.
+            const fileName =
+              serialized
+                .split(/[\\/]/)
+                .filter((part) => part !== '')
+                .pop() ?? serialized
+            return (
+              <button
+                type="button"
+                className="md-property-link md-property-value"
+                title={previewOpen ? undefined : `${serialized} — hold ⌘ to preview`}
+                onMouseEnter={(e) => {
+                  cancelHide()
+                  setHovering(true)
+                  const rect = e.currentTarget.getBoundingClientRect()
+                  setPreviewRect(rect)
+                  if (cmdDown) openPreview(rect)
+                }}
+                onMouseLeave={() => {
+                  setHovering(false)
+                  scheduleHide()
+                }}
+                onClick={(e) => {
+                  e.preventDefault()
+                  e.stopPropagation()
+                  onOpenPdf(serialized)
+                }}
+              >
+                {fileName}
+              </button>
+            )
+          })()
+        ) : isDateKey(entryKey) ? (
+          <>
+            {scalarDisplay(
+              isoToDdMmYyyy(toDateInputValue(serialized)) || serialized,
+              `${entryKey}-date`
+            )}
+            <button
+              type="button"
+              className="md-property-clear"
+              title="Clear date"
+              aria-label="Clear date"
+              onClick={(e) => {
+                e.stopPropagation()
+                onCommit(entryKey, '', false)
+              }}
+            >
+              <X className="md-property-clear-icon" />
+            </button>
+          </>
+        ) : Array.isArray(value) ? (
+          value.length > 0 ? (
+            value.map((item, i) =>
+              isUrlValue(item) ? (
+                <a
+                  key={`${entryKey}-${i}`}
+                  className="md-property-link"
+                  href={item}
+                  title={item}
+                  onClick={(e) => {
+                    e.preventDefault()
+                    e.stopPropagation()
+                    openExternal(item)
+                  }}
+                >
+                  {item}
+                </a>
+              ) : (
+                <span key={`${entryKey}-${i}`} className="md-property-chip">
+                  {item}
+                </span>
+              )
+            )
+          ) : (
+            scalarDisplay('', `${entryKey}-empty`)
+          )
+        ) : (
+          scalarDisplay(serialized, `${entryKey}-scalar`)
+        )}
+        {previewOpen && previewKind !== null && previewRect !== null && (
+          <PdfPreviewPopover
+            vaultId={vaultId}
+            resolved={previewKind}
+            rect={previewRect}
+            onReveal={() => {
+              if (previewKind.kind !== 'external') return
+              void window.api.vault.revealPath({ absPath: previewKind.absPath }).catch((err) => {
+                console.error('[properties] Failed to reveal the file:', err)
+              })
+            }}
+            onMouseEnter={() => {
+              cancelHide()
+            }}
+            onMouseLeave={() => {
+              scheduleHide()
+            }}
+          />
+        )}
+      </div>
+    </div>
+  )
+}
+
+function Properties({
+  data,
+  pendingKey,
+  onCommit,
+  onOpenPdf,
+  vaultId
+}: {
+  data: FrontmatterData
+  pendingKey: string | null
+  onCommit: (key: string, text: string, wasList: boolean) => void
+  onOpenPdf: (ref: string) => void
+  vaultId: string
+}): React.JSX.Element {
+  const entries = Object.entries(data)
+  return (
+    <div className="md-properties">
+      {entries.map(([key, value]) => (
+        <PropertyRow
+          key={key}
+          entryKey={key}
+          value={value}
+          pending={pendingKey === key}
+          onCommit={onCommit}
+          onOpenPdf={onOpenPdf}
+          vaultId={vaultId}
+        />
+      ))}
+    </div>
+  )
+}
+
+/**
+ * Markdown viewer: renders GitHub-flavored Markdown in a centered reading
+ * column with an editable properties panel and an always-live WYSIWYG
+ * body editor (Obsidian/Notion style): clicking the body starts editing
+ * the rendered content directly, auto-saving as you type.
+ *
+ * Custom syntax (“data types”, e.g. Obsidian callouts) is pluggable — see
+ * `markdown/dataTypes/` and `markdown/registry.tsx`. Data types may write
+ * back to the file (e.g. the Q&A checkbox): this viewer registers a host
+ * context (`markdown/host.ts`) and refreshes when they ask for it.
+ */
+export function MarkdownViewer({ vaultId, relPath }: MarkdownViewerProps): React.JSX.Element {
+  const { openFile } = useVault()
+  const [state, setState] = useState<LoadState | null>(null)
+  const [version, setVersion] = useState(0)
+  const reload = useCallback((): void => setVersion((v) => v + 1), [])
+  const [savingKey, setSavingKey] = useState<string | null>(null)
+  // Persists an edited property back into the frontmatter block on disk.
+  const commitProperty = useCallback(
+    (key: string, text: string, wasList: boolean): void => {
+      if (savingKey !== null) return
+      setSavingKey(key)
+      updateProperty(vaultId, relPath, key, text, wasList)
+        .then((done) => {
+          if (!done) {
+            console.error('[properties] Failed to update the property in the file.')
+            return
+          }
+          reload()
+        })
+        .catch((err) => {
+          console.error('[properties] Failed to update the property:', err)
+        })
+        .finally(() => setSavingKey(null))
+    },
+    [savingKey, vaultId, relPath, reload]
+  )
+
+  // Opens a `PDF` frontmatter reference: vault files open as a tab,
+  // external files are revealed in the OS file manager.
+  const openPdf = async (ref: string): Promise<void> => {
+    const res = await window.api.vault.resolvePdfRef({ id: vaultId, ref })
+    if (!res.ok) {
+      console.error('[properties] Failed to resolve the PDF reference:', res.error.message)
+      return
+    }
+    if (res.data.kind === 'vault') {
+      openFile(res.data.relPath, false)
+      return
+    }
+    if (res.data.kind === 'external') {
+      const reveal = await window.api.vault.revealPath({ absPath: res.data.absPath })
+      if (!reveal.ok) {
+        console.error('[properties] Failed to reveal the file:', reveal.error.message)
+      }
+      return
+    }
+    console.warn('[properties] PDF file not found:', ref)
+  }
+
+  useEffect(() => {
+    setMarkdownHost({ vaultId, relPath, reload })
+    return () => setMarkdownHost(null)
+  }, [vaultId, relPath, reload])
+
+  useEffect(() => {
+    let cancelled = false
+    const load = async (): Promise<void> => {
+      try {
+        const res = await window.api.vault.readFile({ id: vaultId, relPath })
+        if (cancelled) return
+        if (!res.ok) {
+          setState({ relPath, frontmatter: {}, error: res.error.message })
+          return
+        }
+        if (cancelled) return
+        const raw = new TextDecoder('utf-8').decode(res.data)
+        // Canonicalize `aliases`/`Categories` list syntax before parsing so
+        // both keys are stored the same way in the file.
+        let text = raw
+        try {
+          const normalized = await normalizeListSyntax(vaultId, relPath, raw)
+          if (cancelled) return
+          if (normalized !== null) text = normalized
+        } catch (err) {
+          console.error('[properties] Failed to normalize list syntax:', err)
+        }
+        const { data, body } = parseFrontmatter(text)
+        setState({ relPath, frontmatter: data, content: body })
+      } catch (err) {
+        if (cancelled) return
+        setState({
+          relPath,
+          frontmatter: {},
+          error: err instanceof Error ? err.message : String(err)
+        })
+      }
+    }
+    void load()
+    return () => {
+      cancelled = true
+    }
+  }, [vaultId, relPath, version])
+
+  // Only show state that belongs to the file currently open — switching
+  // files goes back to the loading state until the new content arrives.
+  const current = state !== null && state.relPath === relPath ? state : null
+
+  if (current === null) {
+    return (
+      <div className="flex h-full items-center justify-center text-sm text-ink-soft">Loading…</div>
+    )
+  }
+
+  if (current.error !== undefined) {
+    return (
+      <div className="flex h-full items-center justify-center px-8 text-sm text-danger">
+        {current.error}
+      </div>
+    )
+  }
+
+  return (
+    <div className="h-full overflow-auto">
+      <div className="mx-auto max-w-3xl px-8 py-10">
+        <article className="md-body">
+          {Object.keys(current.frontmatter).length > 0 && (
+            <Properties
+              data={current.frontmatter}
+              pendingKey={savingKey}
+              onCommit={commitProperty}
+              onOpenPdf={openPdf}
+              vaultId={vaultId}
+            />
+          )}
+          <BodyEditor
+            key={relPath}
+            vaultId={vaultId}
+            relPath={relPath}
+            initial={current.content ?? ''}
+          />
+        </article>
+      </div>
+    </div>
+  )
+}

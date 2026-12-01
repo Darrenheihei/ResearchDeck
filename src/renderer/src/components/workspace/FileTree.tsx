@@ -30,6 +30,8 @@ interface NodeRowProps {
   onHoverFile(node: VaultNode, rect: DOMRect): void
   onHoverLeave(): void
   onResearchFolderClick(node: VaultNode): void
+  suppressTooltip: boolean
+  onDragToggle(dragging: boolean): void
 }
 
 function NodeRow({
@@ -43,7 +45,9 @@ function NodeRow({
   onPinFile,
   onHoverFile,
   onHoverLeave,
-  onResearchFolderClick
+  onResearchFolderClick,
+  suppressTooltip,
+  onDragToggle
 }: NodeRowProps): React.JSX.Element {
   const isDir = node.kind === 'directory'
   const isOpen = isDir && expanded.has(node.path)
@@ -113,6 +117,8 @@ function NodeRow({
                   onHoverFile={onHoverFile}
                   onHoverLeave={onHoverLeave}
                   onResearchFolderClick={onResearchFolderClick}
+                  suppressTooltip={suppressTooltip}
+                  onDragToggle={onDragToggle}
                 />
               ))}
             </div>
@@ -126,12 +132,23 @@ function NodeRow({
     <button
       type="button"
       style={indent}
+      draggable
+      onDragStart={(e) => {
+        e.dataTransfer.setData('application/x-rd-vault-path', node.path)
+        e.dataTransfer.effectAllowed = 'copy'
+        onDragToggle(true)
+      }}
+      onDragEnd={() => {
+        onDragToggle(false)
+      }}
       onClick={() => {
         onHoverLeave()
         onOpenFile(node.path)
       }}
       onDoubleClick={() => onPinFile(node.path)}
-      onMouseEnter={(e) => onHoverFile(node, e.currentTarget.getBoundingClientRect())}
+      onMouseEnter={(e) => {
+        if (!suppressTooltip) onHoverFile(node, e.currentTarget.getBoundingClientRect())
+      }}
       onMouseLeave={onHoverLeave}
       className={`flex w-full cursor-pointer items-center gap-1 rounded-md py-1 pr-2 text-left text-sm transition-colors hover:bg-black/5 dark:hover:bg-white/10 ${
         isActive ? 'bg-accent-soft font-medium text-accent' : 'text-ink'
@@ -158,6 +175,10 @@ export function FileTree({
 }: FileTreeProps): React.JSX.Element {
   const [expanded, setExpanded] = useState<Set<string>>(() => new Set())
   const [tooltip, setTooltip] = useState<{ relPath: string; x: number; y: number } | null>(null)
+  // While a row is being dragged out of the tree its tooltip is suppressed —
+  // mouseleave never fires mid-drag, so it would otherwise stay visible for
+  // the whole drag.
+  const [dragging, setDragging] = useState(false)
   const tooltipTimer = useRef<number | null>(null)
   const treeRef = useRef<HTMLDivElement | null>(null)
   // Once a tooltip has been shown, hovering other files in the tree shows
@@ -175,6 +196,7 @@ export function FileTree({
   }
 
   const showTooltip = (node: VaultNode, rect: DOMRect): void => {
+    if (dragging) return
     if (tooltipTimer.current !== null) window.clearTimeout(tooltipTimer.current)
     const delay = tooltipArmed.current ? 0 : 1000
     tooltipTimer.current = window.setTimeout(() => {
@@ -302,6 +324,11 @@ export function FileTree({
             onHoverFile={showTooltip}
             onHoverLeave={hideTooltip}
             onResearchFolderClick={openResearchFolder}
+            suppressTooltip={dragging}
+            onDragToggle={(d) => {
+              setDragging(d)
+              if (d) hideTooltip()
+            }}
           />
         ))}
       </div>

@@ -1,4 +1,4 @@
-import { contextBridge, ipcRenderer } from 'electron'
+import { contextBridge, ipcRenderer, webUtils } from 'electron'
 import { electronAPI } from '@electron-toolkit/preload'
 import type { ResearchDeckApi } from '@shared/types'
 
@@ -7,7 +7,8 @@ const api: ResearchDeckApi = {
   app: {
     getSettings: () => ipcRenderer.invoke('app:getSettings'),
     setTheme: (payload) => ipcRenderer.invoke('app:setTheme', payload),
-    getDefaultVaultParent: () => ipcRenderer.invoke('app:getDefaultVaultParent')
+    getDefaultVaultParent: () => ipcRenderer.invoke('app:getDefaultVaultParent'),
+    openExternal: (payload) => ipcRenderer.invoke('app:openExternal', payload)
   },
   dialog: {
     pickDirectory: () => ipcRenderer.invoke('dialog:pickDirectory')
@@ -23,8 +24,17 @@ const api: ResearchDeckApi = {
     revealInFileManager: (payload) => ipcRenderer.invoke('vault:revealInFileManager', payload),
     saveSession: (payload) => ipcRenderer.invoke('vault:saveSession', payload),
     readTree: (payload) => ipcRenderer.invoke('vault:readTree', payload),
-    readFile: (payload) => ipcRenderer.invoke('vault:readFile', payload)
+    readFile: (payload) => ipcRenderer.invoke('vault:readFile', payload),
+    writeFile: (payload) => ipcRenderer.invoke('vault:writeFile', payload),
+    resolvePdfRef: (payload) => ipcRenderer.invoke('vault:resolvePdfRef', payload),
+    revealPath: (payload) => ipcRenderer.invoke('vault:revealPath', payload)
   }
+}
+
+// Resolves an OS-dropped File object to its absolute path (Electron-only API;
+// File.path no longer exists in recent Electron versions).
+const fileBridge = {
+  getPathForFile: (file: File): string => webUtils.getPathForFile(file)
 }
 
 // Use `contextBridge` APIs to expose Electron APIs to
@@ -34,6 +44,7 @@ if (process.contextIsolated) {
   try {
     contextBridge.exposeInMainWorld('electron', electronAPI)
     contextBridge.exposeInMainWorld('api', api)
+    contextBridge.exposeInMainWorld('fileBridge', fileBridge)
   } catch (error) {
     console.error(error)
   }
@@ -42,4 +53,6 @@ if (process.contextIsolated) {
   window.electron = electronAPI
   // @ts-ignore (define in dts)
   window.api = api
+  // @ts-ignore (define in dts)
+  window.fileBridge = fileBridge
 }
