@@ -152,6 +152,16 @@ body {
   background: rgba(249, 115, 22, 0.45);
 }
 
+/* PDF text selection: per-line overlays painted from the selection's client
+   rects, with neighbouring lines split at their midpoint so the strips abut
+   without overlapping — one clean block of highlight (no alpha stacking). */
+.selection-highlight {
+  position: absolute;
+  z-index: 3;
+  pointer-events: none;
+  background: rgba(79, 70, 229, 0.3);
+}
+
 .textLayer {
   > :not(.markedContent),
   .markedContent span:not(.markedContent) {
@@ -175,8 +185,12 @@ body {
     cursor: default;
   }
 
+  /* The selection is painted by the viewer (PdfViewer `paintSelection`) as page
+     overlays: the native highlight covers each line's font content box, which
+     is taller than a PDF's line pitch, so adjacent lines overlap and the
+     translucent colour doubles into darker bands. */
   ::selection {
-    background: rgba(79, 70, 229, 0.3);
+    background: transparent;
     color: transparent;
   }
 
