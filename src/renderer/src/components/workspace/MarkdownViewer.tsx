@@ -17,6 +17,9 @@ import {
   calloutsToMarkdown,
   parseCalloutsFromMarkdown
 } from './markdown/CalloutBlock'
+import { citedCounts, insertCitation, parseLinkTarget, syncCitations } from './markdown/citation'
+import { openCitation } from './markdown/CitationInline'
+import { decodeCitationHtml } from '@shared/citation'
 import { BlockSideMenu } from './markdown/SideMenuOffset'
 import { EditorFormattingToolbar } from './markdown/FormattingToolbar'
 import { setMarkdownHost } from './markdown/host'
@@ -31,6 +34,8 @@ import { parseFrontmatter } from './markdown/frontmatter'
 import type { FrontmatterData, FrontmatterValue } from './markdown/frontmatter'
 import { DatePicker } from './markdown/DatePicker'
 import type { PdfRefResolution } from '@shared/types'
+import { updateBody } from '../../lib/vaultClient'
+import { registerBodyEditor } from './markdown/editorRegistry'
 
 pdfjsLib.GlobalWorkerOptions.workerSrc = workerUrl
 
@@ -188,36 +193,6 @@ async function normalizeListSyntax(
 }
 
 /**
- * Replace the note body (everything after the frontmatter block) while
- * keeping the frontmatter lines untouched. Files without frontmatter are
- * rewritten as body-only.
- */
-async function updateBody(vaultId: string, relPath: string, newBody: string): Promise<boolean> {
-  const res = await window.api.vault.readFile({ id: vaultId, relPath })
-  if (!res.ok) return false
-  const lines = new TextDecoder('utf-8').decode(res.data).split('\n')
-  let front: string[] = []
-  if (lines[0]?.trim() === '---') {
-    let close = -1
-    for (let i = 1; i < lines.length; i++) {
-      if (lines[i].trim() === '---') {
-        close = i
-        break
-      }
-    }
-    if (close === -1) return false
-    front = lines.slice(0, close + 1)
-  }
-  const out = [...front, ...newBody.split('\n')].join('\n')
-  const write = await window.api.vault.writeFile({
-    id: vaultId,
-    relPath,
-    data: new TextEncoder().encode(out)
-  })
-  return write.ok
-}
-
-/**
  * Notion-style always-live editor for the whole note body: a single
  * BlockNote (ProseMirror/TipTap) block-based WYSIWYG surface — the rendered
  * content and the editable content are the same thing, so there is no edit
@@ -240,6 +215,16 @@ function BodyEditor({
   const editor = useCreateBlockNote({ schema: bodySchema }, [initialOnce, relPath])
   const saveTimerRef = useRef<number | null>(null)
   const dirtyRef = useRef(false)
+  /** Inline citations present after the last change, so a deleted one can be
+   * told from a newly added one (see the onChange handler). */
+  const citedRef = useRef<Map<string, number>>(new Map())
+  /** Re-entrancy guard: removing a reference entry fires onChange again. */
+  const pruningRef = useRef(false)
+  const { openFile } = useVault()
+  /** The editor's wrapper — a stable ancestor of the editor DOM, which is
+   * recreated whenever the editor remounts (`useCreateBlockNote` deps, hot
+   * reload), so the capture-phase handlers below attach here. */
+  const wrapperRef = useRef<HTMLDivElement | null>(null)
 
   const saveNow = async (): Promise<void> => {
     if (!dirtyRef.current) return
@@ -271,14 +256,35 @@ function BodyEditor({
       if (initialOnce.trim() === '') return
       const blocks = parseCalloutsFromMarkdown(editor, initialOnce)
       if (blocks.length === 0) return
-      editor.replaceBlocks(
-        editor.document,
-        blocks as unknown as Parameters<typeof editor.replaceBlocks>[1]
-      )
+      pruningRef.current = true
+      try {
+        editor.replaceBlocks(
+          editor.document,
+          blocks as unknown as Parameters<typeof editor.replaceBlocks>[1]
+        )
+      } finally {
+        // Loading replaces the whole document: nothing was "deleted".
+        citedRef.current = citedCounts(editor)
+        pruningRef.current = false
+      }
     } catch (err) {
       console.error('[viewer] Failed to load the note body:', err)
     }
   }, [editor, initialOnce])
+
+  // Publish the mounted editor so "Paste as citation" on this note (the
+  // editor's or the file tree's context menu) can go through it — the change
+  // autosaves and shows at once, instead of writing the file underneath
+  // unsaved edits — and tell the main process, so the editor's native text
+  // menu can offer the item.
+  useEffect(() => {
+    registerBodyEditor(relPath, editor)
+    void window.api.app.setCitationPasteTarget({ relPath })
+    return () => {
+      registerBodyEditor(relPath, null)
+      void window.api.app.setCitationPasteTarget(null)
+    }
+  }, [editor, relPath])
 
   // Flush pending changes when the component unmounts (file switch).
   useEffect(
@@ -296,6 +302,48 @@ function BodyEditor({
     [editor, vaultId, relPath]
   )
 
+  // "Copy as citation" in the PDF viewer puts the citation on the clipboard as
+  // HTML (see shared/citation.ts). Pasting it here inserts a `[^n]` marker at
+  // the caret and its definition under `## References`. Captured before the
+  // editor's own paste handling, which would insert the raw span instead.
+  useEffect(() => {
+    const el = wrapperRef.current
+    if (!el) return
+    const onPaste = (e: ClipboardEvent): void => {
+      const payload = decodeCitationHtml(e.clipboardData?.getData('text/html') ?? '')
+      if (payload === null) return
+      e.preventDefault()
+      e.stopPropagation()
+      insertCitation(editor, payload)
+    }
+    el.addEventListener('paste', onPaste, true)
+    return () => el.removeEventListener('paste', onPaste, true)
+  }, [editor])
+
+  // Links to vault files — the reference entries (`[smith2023, p.4](papers/x.pdf#page=4)`)
+  // — must not navigate the window: open the file instead, at the page when
+  // anchored. Web links keep the editor's default (opened externally).
+  // Captured on the wrapper, before the editor's own link click handling
+  // (BlockNote's link mark opens `href` in a new window on click, which in
+  // Electron ends up in the system browser). Any anchor whose href is not a
+  // web link counts as a vault link, whichever node rendered it.
+  useEffect(() => {
+    const el = wrapperRef.current
+    if (!el) return
+    const onClick = (e: MouseEvent): void => {
+      if (e.button !== 0 || e.metaKey || e.ctrlKey) return
+      const target = e.target
+      if (!(target instanceof Element)) return
+      const href = target.closest('a[href]')?.getAttribute('href')?.trim() ?? ''
+      if (href === '' || /^(https?:|mailto:|javascript:|#)/i.test(href)) return
+      e.preventDefault()
+      e.stopPropagation()
+      void openCitation(parseLinkTarget(href) ?? { ref: href }, vaultId, openFile)
+    }
+    el.addEventListener('click', onClick, true)
+    return () => el.removeEventListener('click', onClick, true)
+  }, [vaultId, openFile])
+
   const theme = document.documentElement.classList.contains('dark') ? 'dark' : 'light'
 
   // Two default behaviors would convert an empty CALLOUT itself when the
@@ -303,7 +351,6 @@ function BodyEditor({
   // markdown list input rules (typing "1. ", "- ", "[ ] "). A capture-phase
   // keydown on the editor wrapper runs before the editor's own handlers and
   // routes both into a nested child instead — Notion-style nesting.
-  const wrapperRef = useRef<HTMLDivElement | null>(null)
   useEffect(() => {
     const el = wrapperRef.current
     if (el === null) return
@@ -470,6 +517,16 @@ function BodyEditor({
         // The side menu is rendered below with a heading-aware handle offset.
         sideMenu={false}
         onChange={() => {
+          // Deleting a citation's last superscript removes its reference
+          // entry and compacts the remaining numbers ([2] becomes [1]). The
+          // edits fire onChange again, hence the guard.
+          if (pruningRef.current) return
+          pruningRef.current = true
+          try {
+            citedRef.current = syncCitations(editor, citedRef.current)
+          } finally {
+            pruningRef.current = false
+          }
           scheduleSave()
         }}
       >

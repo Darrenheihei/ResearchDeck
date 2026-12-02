@@ -22,6 +22,21 @@ export interface SessionTab {
   relPath: string
   /** Preview tabs (italic, not pinned) are replaced by the next previewed file. */
   pinned: boolean
+  /** PDF tabs: a page to jump to when the viewer mounts or when a citation
+   * targets this tab (see `openFile`), the passage to highlight there (its
+   * search key) and how long the passage is (`len`), so the highlight covers
+   * all of it. */
+  page?: number
+  search?: string
+  len?: number
+}
+
+/** What "Copy as citation" carries from the PDF viewer to a note: the PDF
+ * (vault-relative), the page the selection starts on, and the passage. */
+export interface PdfCitationPayload {
+  pdf: string
+  page: number
+  quote: string
 }
 
 export interface VaultSession {
@@ -88,6 +103,21 @@ export interface ResearchDeckApi {
     setTheme(payload: { theme: Theme }): Promise<Result<AppSettings>>
     getDefaultVaultParent(): Promise<Result<string>>
     openExternal(payload: { url: string }): Promise<Result<null>>
+    /** The PDF viewer reports its current text selection so the native context
+     * menu can offer "Copy as citation"; `null` clears it. */
+    setPdfCitation(payload: PdfCitationPayload | null): Promise<Result<null>>
+    /** The system clipboard's text flavors. "Paste as citation" needs the HTML
+     * flavor, where the citation payload travels (see shared/citation.ts). */
+    readClipboard(): Promise<Result<{ html: string; text: string }>>
+    /** Pop the native context menu of a markdown file in the file tree at the
+     * pointer; its "Paste as citation" item comes back as `onPasteCitation`. */
+    showFileMenu(payload: { relPath: string }): Promise<Result<null>>
+    /** The note editor currently open, so the native text context menu can
+     * offer "Paste as citation" (inserted at the caret); `null` clears it. */
+    setCitationPasteTarget(payload: { relPath: string } | null): Promise<Result<null>>
+    /** A "Paste as citation" chosen from a native context menu: the note, and
+     * whether it goes at the caret (the open editor) or at the end (the tree). */
+    onPasteCitation(callback: (payload: { relPath: string; atCaret: boolean }) => void): () => void
   }
   dialog: {
     pickDirectory(): Promise<string | null>

@@ -1,10 +1,4 @@
-import {
-  BlockNoteSchema,
-  BlockSchemaFromSpecs,
-  InlineContentSchemaFromSpecs,
-  insertOrUpdateBlockForSlashMenu,
-  StyleSchemaFromSpecs
-} from '@blocknote/core'
+import { BlockNoteSchema, insertOrUpdateBlockForSlashMenu } from '@blocknote/core'
 import type { BlockNoteEditor } from '@blocknote/core'
 import {
   createReactBlockSpec,
@@ -23,6 +17,8 @@ import { CALLOUT_COLORS, CALLOUT_ICONS, CALLOUT_TITLES } from './dataTypes/callo
 import './dataTypes/callout.css'
 import { QaAnswerBlockSpec, QaBlockSpec } from './QaBlock'
 import { blockToMarkdown, parseMarkdownWithColors } from './colorMarks'
+import { CitationInlineSpec, ReferenceLabelSpec } from './CitationInline'
+import { SubscriptSpec, SuperscriptSpec } from './ScriptStyles'
 
 /**
  * Obsidian-style callout as a custom BlockNote block.
@@ -348,16 +344,24 @@ const CalloutBlockSpec = createReactBlockSpec(calloutConfig, {
 })
 
 /** The note-body editor schema: BlockNote defaults plus the callout and
- * Q&A blocks (both converted by the pre-parser below). `qaAnswer` is the
- * divider block between a Q&A card's question lines and its answer lines. */
+ * Q&A blocks (both converted by the pre-parser below), the citation inline
+ * contents — a `[^n]` footnote reference and the `[^n]:` label of a reference
+ * entry; see CitationInline.tsx — and the superscript/subscript text styles
+ * (`<sup>`/`<sub>` in the file; see ScriptStyles.ts). `qaAnswer` is the divider
+ * block between a Q&A card's question lines and its answer lines. */
 export const bodySchema = BlockNoteSchema.create().extend({
-  blockSpecs: { callout: CalloutBlockSpec(), qa: QaBlockSpec(), qaAnswer: QaAnswerBlockSpec() }
+  blockSpecs: { callout: CalloutBlockSpec(), qa: QaBlockSpec(), qaAnswer: QaAnswerBlockSpec() },
+  inlineContentSpecs: { citation: CitationInlineSpec, referenceLabel: ReferenceLabelSpec },
+  styleSpecs: { superscript: SuperscriptSpec, subscript: SubscriptSpec }
 })
 
-type BodyEditor = BlockNoteEditor<
-  BlockSchemaFromSpecs<typeof bodySchema.blockSpecs>,
-  InlineContentSchemaFromSpecs<typeof bodySchema.inlineContentSpecs>,
-  StyleSchemaFromSpecs<typeof bodySchema.styleSpecs>
+// Derived from the schema object's resolved schemas — the same types
+// `useCreateBlockNote({ schema: bodySchema })` infers — so the editor the
+// component creates is assignable to this alias.
+export type BodyEditor = BlockNoteEditor<
+  typeof bodySchema.blockSchema,
+  typeof bodySchema.inlineContentSchema,
+  typeof bodySchema.styleSchema
 >
 
 /** The `/` slash-menu item that inserts an empty callout at the cursor. */

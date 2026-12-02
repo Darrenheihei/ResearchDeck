@@ -1,8 +1,9 @@
 import { promises as fsp } from 'node:fs'
 import { homedir } from 'node:os'
 import { relative, resolve, sep } from 'node:path'
-import { dialog, ipcMain, shell } from 'electron'
-import type { AppSettings, Result, VaultErrorCode } from '@shared/types'
+import { dialog, ipcMain, shell, clipboard, ClipboardItem, BrowserWindow, Menu } from 'electron'
+import type { AppSettings, PdfCitationPayload, Result, VaultErrorCode } from '@shared/types'
+import { encodeCitationHtml, sanitizeCitationPayload } from '@shared/citation'
 import { isTheme, readSettings, writeSettings } from './storage/appSettings'
 import { isValidRelPath } from './storage/sessionStore'
 import {
@@ -27,6 +28,52 @@ function ok<T>(data: T): Result<T> {
 
 function fail(code: VaultErrorCode, message: string): Result<never> {
   return { ok: false, error: { code, message } }
+}
+
+/**
+ * The PDF viewer's current text selection, when it can be cited — set by the
+ * renderer on every selection change (cleared with `null`). Read by the
+ * window's context menu (index.ts) to offer "Copy as citation".
+ */
+let pdfCitation: PdfCitationPayload | null = null
+
+export function getPdfCitation(): PdfCitationPayload | null {
+  return pdfCitation
+}
+
+/** The note whose editor is open: the window's text context menu offers "Paste
+ * as citation" (at the caret) while one is set (see index.ts). */
+let citationPasteTarget: string | null = null
+
+export function getCitationPasteTarget(): string | null {
+  return citationPasteTarget
+}
+
+/** "Copy as citation": the citation as HTML on the clipboard (the payload in a
+ * marker span, decoded by the note editor's paste handler) with the passage as
+ * plain text for any other paste target. */
+export function copyPdfCitationToClipboard(): void {
+  if (pdfCitation === null) return
+  void clipboard.write([
+    new ClipboardItem({
+      'text/plain': pdfCitation.quote,
+      'text/html': encodeCitationHtml(pdfCitation)
+    })
+  ])
+}
+
+/** The text of flavor `mime` among the clipboard items read, or '' when the
+ * clipboard does not carry it. */
+async function clipboardFlavor(items: Electron.ClipboardItem[], mime: string): Promise<string> {
+  const item = items.find((candidate) => candidate.types.includes(mime))
+  if (item === undefined) return ''
+  try {
+    const data = await item.getType(mime)
+    // Only the bookmark flavor resolves to something other than a Blob.
+    return data instanceof Blob ? await data.text() : ''
+  } catch {
+    return ''
+  }
 }
 
 async function wrap<T>(fn: () => Promise<T>): Promise<Result<T>> {
@@ -171,6 +218,53 @@ export function registerIpcHandlers(): void {
         throw new VaultOpError('INVALID_INPUT', 'Only http(s) URLs can be opened.')
       }
       await shell.openExternal(url)
+      return null
+    })
+  )
+
+  // The PDF viewer reports its text selection so the native context menu can
+  // offer "Copy as citation" (see getPdfCitation / copyPdfCitationToClipboard).
+  ipcMain.handle('app:setPdfCitation', (_event, payload) =>
+    wrap(async () => {
+      pdfCitation = payload === null ? null : sanitizeCitationPayload(payload)
+      return null
+    })
+  )
+
+  ipcMain.handle('app:setCitationPasteTarget', (_event, payload) =>
+    wrap(async () => {
+      citationPasteTarget = payload === null ? null : asString(asRecord(payload), 'relPath')
+      return null
+    })
+  )
+
+  // The clipboard's text flavors for the file tree's "Paste as citation": the
+  // renderer's async clipboard API is permission-gated and focused-document
+  // only, while Electron's clipboard reads the same flavors deterministically.
+  ipcMain.handle('app:readClipboard', () =>
+    wrap(async () => {
+      const items = await clipboard.read()
+      return { html: await clipboardFlavor(items, 'text/html'), text: await clipboard.readText() }
+    })
+  )
+
+  // The file tree's context menu on a markdown file, as a native menu at the
+  // pointer (the renderer's contextmenu handler suppresses the default one).
+  // "Paste as citation" is done in the renderer — it owns the note editors and
+  // the reference logic — so the choice is sent back to it.
+  ipcMain.handle('app:showFileMenu', (event, payload) =>
+    wrap(async () => {
+      const relPath = asString(asRecord(payload), 'relPath')
+      if (!isValidRelPath(relPath)) {
+        throw new VaultOpError('INVALID_INPUT', 'Invalid vault file path.')
+      }
+      const window = BrowserWindow.fromWebContents(event.sender)
+      Menu.buildFromTemplate([
+        {
+          label: 'Paste as citation',
+          click: () => event.sender.send('app:pasteCitation', { relPath, atCaret: false })
+        }
+      ]).popup({ window: window ?? undefined })
       return null
     })
   )

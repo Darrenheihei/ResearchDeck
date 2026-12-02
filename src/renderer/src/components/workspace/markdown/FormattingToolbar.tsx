@@ -9,12 +9,13 @@ import {
   usePortalElement
 } from '@blocknote/react'
 import { Eraser } from 'lucide-react'
+import { SubscriptIcon, SuperscriptIcon } from '../../icons'
 
 /**
  * The text-selection formatting toolbar, rebuilt from BlockNote's own toolbar
  * components with the complete set of inline formats the editor supports:
- * bold, italic, underline, strike, code, text color, background color, link,
- * and clear formatting.
+ * bold, italic, underline, strike, code, superscript, subscript, text color,
+ * background color, link, and clear formatting.
  *
  * Why not the default toolbar: it has no inline-code button, no clear-format
  * button, and hides the two color pickers inside a single combined dropdown.
@@ -223,6 +224,8 @@ function ClearFormatButton(): React.JSX.Element {
     underline?: boolean
     strike?: boolean
     code?: boolean
+    superscript?: boolean
+    subscript?: boolean
     textColor?: string
     backgroundColor?: string
   }
@@ -232,6 +235,8 @@ function ClearFormatButton(): React.JSX.Element {
     active.underline === true ||
     active.strike === true ||
     active.code === true ||
+    active.superscript === true ||
+    active.subscript === true ||
     active.textColor !== undefined ||
     active.backgroundColor !== undefined
 
@@ -243,15 +248,44 @@ function ClearFormatButton(): React.JSX.Element {
       icon={<Eraser size={20} />}
       isDisabled={!hasFormats}
       onClick={() => {
+        // The toolbar's editor is typed with BlockNote's default styles; the
+        // script styles are the body schema's own (ScriptStyles.ts).
         editor.removeStyles({
           bold: true,
           italic: true,
           underline: true,
           strike: true,
           code: true,
+          superscript: true,
+          subscript: true,
           textColor: 'default',
           backgroundColor: 'default'
-        })
+        } as never)
+        editor.focus()
+      }}
+    />
+  )
+}
+
+/**
+ * Toggles the superscript or subscript style (custom styles; see
+ * ScriptStyles.ts). BlockNote's `BasicTextStyleButton` only knows its built-in
+ * styles, so this mirrors it for the two script styles.
+ */
+function ScriptStyleButton({ type }: { type: 'superscript' | 'subscript' }): React.JSX.Element {
+  const Components = useComponentsContext()!
+  const editor = useBlockNoteEditor()!
+  const active = useActiveStyles(editor) as { superscript?: boolean; subscript?: boolean }
+  const label = type === 'superscript' ? 'Superscript' : 'Subscript'
+  return (
+    <Components.FormattingToolbar.Button
+      className="bn-button"
+      label={label}
+      mainTooltip={label}
+      icon={type === 'superscript' ? <SuperscriptIcon size={20} /> : <SubscriptIcon size={20} />}
+      isSelected={active[type] === true}
+      onClick={() => {
+        editor.toggleStyles({ [type]: true } as never)
         editor.focus()
       }}
     />
@@ -267,6 +301,8 @@ export function CustomFormattingToolbar(): React.JSX.Element {
       <BasicTextStyleButton basicTextStyle="underline" />
       <BasicTextStyleButton basicTextStyle="strike" />
       <BasicTextStyleButton basicTextStyle="code" />
+      <ScriptStyleButton type="superscript" />
+      <ScriptStyleButton type="subscript" />
       <ColorMenuButton kind="text" />
       <ColorMenuButton kind="background" />
       <CreateLinkButton />

@@ -8,7 +8,17 @@ const api: ResearchDeckApi = {
     getSettings: () => ipcRenderer.invoke('app:getSettings'),
     setTheme: (payload) => ipcRenderer.invoke('app:setTheme', payload),
     getDefaultVaultParent: () => ipcRenderer.invoke('app:getDefaultVaultParent'),
-    openExternal: (payload) => ipcRenderer.invoke('app:openExternal', payload)
+    openExternal: (payload) => ipcRenderer.invoke('app:openExternal', payload),
+    setPdfCitation: (payload) => ipcRenderer.invoke('app:setPdfCitation', payload),
+    readClipboard: () => ipcRenderer.invoke('app:readClipboard'),
+    showFileMenu: (payload) => ipcRenderer.invoke('app:showFileMenu', payload),
+    setCitationPasteTarget: (payload) => ipcRenderer.invoke('app:setCitationPasteTarget', payload),
+    onPasteCitation: (callback) => {
+      const listener = (_event, payload: { relPath: string; atCaret: boolean }): void =>
+        callback(payload)
+      ipcRenderer.on('app:pasteCitation', listener)
+      return () => ipcRenderer.removeListener('app:pasteCitation', listener)
+    }
   },
   dialog: {
     pickDirectory: () => ipcRenderer.invoke('dialog:pickDirectory')

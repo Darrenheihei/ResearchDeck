@@ -1,30 +1,45 @@
 /**
- * Text color and background highlight persistence for the note body.
+ * Text color, background highlight and superscript/subscript persistence for
+ * the note body, plus the citation nodes' round trip.
  *
- * BlockNote's markdown serializer is lossy for colors: plain markdown has no
- * syntax for them, so `blocksToMarkdownLossy` silently drops both. This module
- * keeps them across save/load with a conversion on each side of BlockNote's own
- * parser and serializer, in syntax Obsidian understands.
+ * BlockNote's markdown serializer is lossy for these: plain markdown has no
+ * syntax for colors or scripts, and inline content nodes come out as nothing,
+ * so `blocksToMarkdownLossy` silently drops them. This module keeps them
+ * across save/load with a conversion on each side of BlockNote's own parser
+ * and serializer, in syntax Obsidian understands.
  *
- * Save (`blockToMarkdown`): in a deep copy of the block, every colored text run
+ * Save (`blockToMarkdown`): in a deep copy of the block, every such text run
  * is wrapped in a printable sentinel, `⟦b:yellow⟧text⟦/⟧` (b = background,
- * t = text color). The serializer passes the sentinels through untouched in
- * every block type (paragraphs, headings, lists, quotes, table cells, nested
- * children), so the markdown output is then rewritten:
+ * t = text color, s = superscript, u = subscript; nested runs nest), and
+ * citation nodes become `⟦c:n⟧` / `⟦r:n⟧`. The serializer passes the
+ * sentinels through untouched in every block type (paragraphs, headings,
+ * lists, quotes, table cells, nested children), so the markdown output is
+ * then rewritten, innermost pair first:
  *   - yellow background     → `==text==` (Obsidian's native highlight)
- *   - any other background  → `<span style="background-color: red">text</span>`
- *   - text color            → `<span style="color: red">text</span>`
+ *   - any other background  → `<span style="background-color: red;">text</span>`
+ *   - text color            → `<span style="color: red;">text</span>`
+ *   - superscript/subscript → `<sup>text</sup>` / `<sub>text</sub>`
+ *   - citation `n`          → `[^n]`, a reference entry's label → `[^n]:`
  * The palette keys double as CSS color keywords, which keeps the file readable
- * and lets Obsidian render the spans. Blocks without colored runs skip the
+ * and lets Obsidian render the spans. Blocks without any of these skip the
  * copy and go straight to BlockNote's serializer.
  *
  * Load (`parseMarkdownWithColors`): before `tryParseMarkdownToBlocks`,
  * `==text==` and `<mark>` are rewritten to the same `<span style>` HTML
  * (BlockNote's HTML parser maps those color names back onto the
- * `backgroundColor` / `textColor` styles); hex/rgb colors from other tools are
- * normalized to palette keys afterwards so the toolbar reflects them and the
- * dark theme palette applies.
+ * `backgroundColor` / `textColor` styles), a `[^n]` reference and a line's
+ * leading `[^n]:` become the markers the citation inline contents parse, and
+ * `<sup>`/`<sub>` are parsed by the script styles themselves (ScriptStyles.ts);
+ * hex/rgb colors from other tools are normalized to palette keys afterwards so
+ * the toolbar reflects them and the dark theme palette applies.
  */
+
+import {
+  CITATION_DEF_PREFIX_RE,
+  CITATION_REF_RE,
+  citationHtml,
+  referenceLabelHtml
+} from './citation'
 
 /** The slice of the editor the conversions need. `blocksToMarkdownLossy` takes
  * `never[]` because BlockNote declares it as an arrow property (strict
@@ -64,7 +79,13 @@ const CLOSE = '\u27e7'
 /** One colored run, innermost first (a run with both colors nests). */
 const COLOR_RUN_RE = /\u27e6([bt]):([^\u27e7]*)\u27e7([^\u27e6\u27e7]*)\u27e6\/\u27e7/g
 /** Any sentinel left over after expansion (a block the converter rewrote). */
-const LEFTOVER_RE = /\u27e6(?:[bt]:[^\u27e7]*)?\u27e7/g
+const LEFTOVER_RE = /\u27e6(?:[btcr]:[^\u27e7]*|[su])?\u27e7/g
+/** A citation node's sentinel (see `withColorSentinels`) → `[^n]`. */
+const CITATION_SENTINEL_RE = /\u27e6c:(\d+)\u27e7/g
+/** A reference entry's label node sentinel → the `[^n]:` it is written as. */
+const REFERENCE_LABEL_SENTINEL_RE = /\u27e6r:(\d+)\u27e7/g
+/** A superscript (`s`) or subscript (`u`) run's sentinel → `<sup>`/`<sub>`. */
+const SCRIPT_SENTINEL_RE = /\u27e6([su])\u27e7([^\u27e6\u27e7]*)\u27e6\/\u27e7/g
 
 function isColor(value: unknown): value is string {
   return typeof value === 'string' && value !== '' && value !== 'default'
@@ -72,25 +93,32 @@ function isColor(value: unknown): value is string {
 
 /** Visit every inline item of a block tree: a block's own content, items nested
  * inside other items (a link wraps its text), table cells (arrays, or
- * `tableCell` objects with their own `content`) and nested child blocks. */
-function forEachInlineItem(block: LooseColorBlock, fn: (item: LooseInlineItem) => void): void {
-  const visit = (item: LooseInlineItem): void => {
+ * `tableCell` objects with their own `content`) and nested child blocks.
+ * `replace` swaps the visited item in its parent array (the deep copy the
+ * callers serialize). */
+function forEachInlineItem(
+  block: LooseColorBlock,
+  fn: (item: LooseInlineItem, replace: (next: LooseInlineItem) => void) => void
+): void {
+  const visit = (item: LooseInlineItem, replace: (next: LooseInlineItem) => void): void => {
+    fn(item, replace)
     if (Array.isArray(item.content)) {
-      for (const nested of item.content as LooseInlineItem[]) visit(nested)
+      const nested = item.content as LooseInlineItem[]
+      nested.forEach((child, index) => visit(child, (next) => (nested[index] = next)))
     }
-    fn(item)
   }
   const content = block.content as
     LooseInlineItem[] | { rows?: { cells?: unknown[] }[] } | undefined
   if (Array.isArray(content)) {
-    for (const item of content) visit(item)
+    content.forEach((item, index) => visit(item, (next) => (content[index] = next)))
   } else if (content !== null && typeof content === 'object' && Array.isArray(content.rows)) {
     for (const row of content.rows) {
       for (const cell of row.cells ?? []) {
         if (Array.isArray(cell)) {
-          for (const item of cell) visit(item as LooseInlineItem)
+          const items = cell as LooseInlineItem[]
+          items.forEach((item, index) => visit(item, (next) => (items[index] = next)))
         } else if (cell !== null && typeof cell === 'object') {
-          visit(cell as LooseInlineItem)
+          visit(cell as LooseInlineItem, () => {})
         }
       }
     }
@@ -100,23 +128,63 @@ function forEachInlineItem(block: LooseColorBlock, fn: (item: LooseInlineItem) =
   }
 }
 
+/** A `citation` inline node's number (`[^n]`, see citation.ts), or null. */
+function citationId(item: LooseInlineItem): string | null {
+  if (item.type !== 'citation') return null
+  const id = (item.props as Record<string, unknown> | undefined)?.['id']
+  return typeof id === 'string' && /^\d+$/.test(id) ? id : null
+}
+
+/** A `referenceLabel` inline node's number (a definition line's `[^n]:`), or null. */
+function referenceLabelId(item: LooseInlineItem): string | null {
+  if (item.type !== 'referenceLabel') return null
+  const id = (item.props as Record<string, unknown> | undefined)?.['id']
+  return typeof id === 'string' && /^\d+$/.test(id) ? id : null
+}
+
+/** True when the block carries anything the lossy serializer would drop: a
+ * colored run, a citation node, a reference entry's label node or a
+ * superscript/subscript run. */
 function hasColorRun(block: LooseColorBlock): boolean {
   let found = false
   forEachInlineItem(block, (item) => {
-    if (found || item.type !== 'text') return
+    if (found) return
+    if (citationId(item) !== null || referenceLabelId(item) !== null) {
+      found = true
+      return
+    }
+    if (item.type !== 'text') return
     const styles = item.styles ?? {}
     if (isColor(styles.textColor) || isColor(styles.backgroundColor)) found = true
+    if (hasScriptStyle(styles)) found = true
   })
   return found
 }
 
-/** Deep copy with every colored run wrapped in sentinels. Returns null when a
- * run already contains a bracket of the sentinel alphabet (user text), so the
- * plain lossy path is used instead of corrupting the text. */
+/** Whether a style set carries the superscript or subscript style. */
+function hasScriptStyle(styles: Record<string, unknown>): boolean {
+  return styles['superscript'] === true || styles['subscript'] === true
+}
+
+/** Deep copy with every colored run wrapped in sentinels, every citation
+ * node turned into a `⟦c:n⟧` sentinel and every reference label node into a
+ * `⟦r:n⟧` one. Returns null when a run already contains a bracket of the
+ * sentinel alphabet (user text), so the plain lossy path is used instead of
+ * corrupting the text. */
 function withColorSentinels(block: LooseColorBlock): LooseColorBlock | null {
   const copy = JSON.parse(JSON.stringify(block)) as LooseColorBlock
   let conflict = false
-  forEachInlineItem(copy, (item) => {
+  forEachInlineItem(copy, (item, replace) => {
+    const citation = citationId(item)
+    if (citation !== null) {
+      replace({ type: 'text', text: `${OPEN}c:${citation}${CLOSE}`, styles: {} })
+      return
+    }
+    const label = referenceLabelId(item)
+    if (label !== null) {
+      replace({ type: 'text', text: `${OPEN}r:${label}${CLOSE}`, styles: {} })
+      return
+    }
     if (item.type !== 'text' || typeof item.text !== 'string') return
     if (item.text.includes(OPEN) || item.text.includes(CLOSE)) {
       conflict = true
@@ -126,10 +194,14 @@ function withColorSentinels(block: LooseColorBlock): LooseColorBlock | null {
     const styles = item.styles ?? {}
     const background = isColor(styles.backgroundColor) ? styles.backgroundColor : null
     const text = isColor(styles.textColor) ? styles.textColor : null
-    if (background === null && text === null) return
+    // A colored run (innermost), then a superscript, then a subscript around
+    // it — expansion resolves each pair from the inside out.
+    if (background === null && text === null && !hasScriptStyle(styles)) return
     let marked = item.text
     if (background !== null) marked = `${OPEN}b:${background}${CLOSE}${marked}${OPEN}/${CLOSE}`
     if (text !== null) marked = `${OPEN}t:${text}${CLOSE}${marked}${OPEN}/${CLOSE}`
+    if (styles['superscript'] === true) marked = `${OPEN}s${CLOSE}${marked}${OPEN}/${CLOSE}`
+    if (styles['subscript'] === true) marked = `${OPEN}u${CLOSE}${marked}${OPEN}/${CLOSE}`
     item.text = marked
   })
   return conflict ? null : copy
@@ -143,23 +215,31 @@ function colorSpan(property: 'color' | 'background-color', value: string, text: 
 }
 
 /** Rewrite every sentinel pair. Loops so a nested run (text color over a
- * background) resolves from the inside out; then drops any leftovers. */
+ * background, a superscript over either) resolves from the inside out; then
+ * drops any leftovers. */
 function expandColorSentinels(markdown: string): string {
   let out = markdown
-  for (let pass = 0; pass < 4; pass += 1) {
-    const next = out.replace(COLOR_RUN_RE, (_match, kind: string, value: string, text: string) => {
-      if (kind === 'b') {
-        // Obsidian's highlight needs the content to hug the delimiters; runs
-        // with edge whitespace use the span form instead.
-        if (value === 'yellow' && text.trim() === text) return `==${text}==`
-        return colorSpan('background-color', value, text)
-      }
-      return colorSpan('color', value, text)
-    })
+  for (let pass = 0; pass < 5; pass += 1) {
+    const next = out
+      .replace(COLOR_RUN_RE, (_match, kind: string, value: string, text: string) => {
+        if (kind === 'b') {
+          // Obsidian's highlight needs the content to hug the delimiters; runs
+          // with edge whitespace use the span form instead.
+          if (value === 'yellow' && text.trim() === text) return `==${text}==`
+          return colorSpan('background-color', value, text)
+        }
+        return colorSpan('color', value, text)
+      })
+      .replace(SCRIPT_SENTINEL_RE, (_match, kind: string, text: string) =>
+        kind === 's' ? `<sup>${text}</sup>` : `<sub>${text}</sub>`
+      )
     if (next === out) break
     out = next
   }
-  return out.replace(LEFTOVER_RE, '')
+  return out
+    .replace(CITATION_SENTINEL_RE, '[^$1]')
+    .replace(REFERENCE_LABEL_SENTINEL_RE, '[^$1]:')
+    .replace(LEFTOVER_RE, '')
 }
 
 /** One block as markdown, with colored runs kept (see the module doc). */
@@ -186,14 +266,22 @@ const CODE_SPAN_SPLIT_RE = /(`+)(?:(?!\1)[\s\S])*?\1(?!`)/g
 const HIGHLIGHT_RE = /(?<![=A-Za-z0-9/])==(\S(?:[\s\S]*?\S)?)==(?![=A-Za-z0-9])/g
 
 function expandHighlightPart(part: string): string {
-  return part
-    .replace(/<mark(?:\s[^>]*)?>/gi, HIGHLIGHT_OPEN)
-    .replace(/<\/mark\s*>/gi, '</span>')
-    .replace(HIGHLIGHT_RE, `${HIGHLIGHT_OPEN}$1</span>`)
+  return (
+    part
+      .replace(/<mark(?:\s[^>]*)?>/gi, HIGHLIGHT_OPEN)
+      .replace(/<\/mark\s*>/gi, '</span>')
+      .replace(HIGHLIGHT_RE, `${HIGHLIGHT_OPEN}$1</span>`)
+      // A citation reference `[^n]` (not a definition line) → the marker the
+      // citation inline content parses.
+      .replace(CITATION_REF_RE, (_match, id: string) => citationHtml(id))
+  )
 }
 
 /** Rewrite Obsidian highlights to colored spans outside fenced code blocks and
- * inline code spans (which must keep their literal `==`). */
+ * inline code spans (which must keep their literal `==`). A definition line's
+ * leading `[^n]:` — recognized at the line start only, so a `[^n]:` inside a
+ * code span or mid-line stays literal — becomes the reference label marker
+ * (shown as `[n]`, written back as `[^n]:`). */
 export function expandHighlightSyntax(markdown: string): string {
   let inFence = false
   return markdown
@@ -204,11 +292,17 @@ export function expandHighlightSyntax(markdown: string): string {
         return line
       }
       if (inFence) return line
+      const def = CITATION_DEF_PREFIX_RE.exec(line)
+      const head = def === null ? '' : `${def[1]}${referenceLabelHtml(def[2])}`
+      const rest = def === null ? line : line.slice(def[0].length)
       // split keeps the code spans (one capture group) at odd indices.
-      return line
-        .split(CODE_SPAN_SPLIT_RE)
-        .map((part, index) => (index % 2 === 1 ? part : expandHighlightPart(part)))
-        .join('')
+      return (
+        head +
+        rest
+          .split(CODE_SPAN_SPLIT_RE)
+          .map((part, index) => (index % 2 === 1 ? part : expandHighlightPart(part)))
+          .join('')
+      )
     })
     .join('\n')
 }

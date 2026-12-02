@@ -1,17 +1,29 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import type { PageViewport, PDFDocumentProxy, PDFPageProxy, RenderTask } from 'pdfjs-dist'
+import type { PdfCitationPayload } from '@shared/types'
 import * as pdfjsLib from 'pdfjs-dist'
 import workerUrl from 'pdfjs-dist/build/pdf.worker.min.mjs?url'
 // Vendored from sindresorhus/word-list (MIT; atebits/Words en.txt, ~275k entries).
 import wordsUrl from '../../assets/words-en.txt?url'
 import { btnIcon } from '../../lib/ui'
 import { ChevronDownIcon, ChevronUpIcon, MinusIcon, PlusIcon, SearchIcon, XIcon } from '../icons'
+import { normalizeForSearch } from './pdfText'
 
 pdfjsLib.GlobalWorkerOptions.workerSrc = workerUrl
 
 interface PdfViewerProps {
   vaultId: string
   relPath: string
+  /** Page to scroll to when set — a citation targeting this tab, or a restored
+   * session (see `openFile`). */
+  page?: number
+  /** A passage to highlight once the document is ready (a citation's search
+   * key): run as a search without opening the search bar. */
+  search?: string
+  /** How long the cited passage is, in normalized characters — the key is
+   * only its first words, and this says how far past it the highlight runs
+   * (a citation entry's `len`; absent for older entries and plain searches). */
+  len?: number
 }
 
 const BASE_MAX = 896 // fit-width cap (max-w-4xl), keeps pages sane on wide panes
@@ -46,6 +58,9 @@ function rescaleTextLayer(wrapper: HTMLDivElement, displayWidth: number): void {
   textDiv.style.transform = ratio === 1 ? 'none' : `scale(${ratio})`
 }
 
+/** Standalone page-number text, optionally decorated ("12", "- 3 -", "xiv"). */
+const PAGE_NUMBER_RE = /^(?:[-–—·•\s])*(?:\d{1,4}|[ivxlcdm]{1,7})(?:[-–—·•\s])*$/i
+
 /**
  * A pdf.js line-end marker: the `<br role="presentation">` the text layer
  * appends after an item flagged `hasEOL`. The viewer's own paragraph markers
@@ -77,6 +92,8 @@ function textNodesOf(layer: Element): { nodes: LayerTextNode[]; length: number }
     if (!(node instanceof Text)) continue
     nodes.push({ node, start: acc, len: node.length })
     acc += node.length
+    // A run of trailing <br>s has no span after it: only the one directly
+    // following a span counts (that is where extractPageText puts one).
     if (isLineBreak(span.nextElementSibling)) acc += 1
   }
   return { nodes, length: acc }
@@ -95,42 +112,31 @@ function pieceRanges(layer: Element, start: number, end: number): Range[] {
   return ranges
 }
 
-/** Standalone page-number text, optionally decorated ("12", "- 3 -", "xiv"). */
-const PAGE_NUMBER_RE = /^(?:[-–—·•\s])*(?:\d{1,4}|[ivxlcdm]{1,7})(?:[-–—·•\s])*$/i
-
-/**
- * Flattens text for search: case-folded, whitespace runs collapsed to single
- * spaces. Hyphens (hard, soft, non-breaking) are dropped along with any
- * whitespace right after them, so words hyphen-split across lines or pages
- * ("ro-bustly") match their unbroken form. The query is normalized the same
- * way, so typed hyphens ("well-known") still match. `map` maps each
- * normalized index back to its source index in `text`.
- */
-function normalizeForSearch(text: string): { norm: string; map: number[] } {
-  let norm = ''
-  const map: number[] = []
-  let lastWasSpace = true
-  for (let i = 0; i < text.length; i++) {
-    const raw = text[i]
-    if (raw === '-' || raw === '\u00ad' || raw === '\u2011') {
-      // Hyphenation join: drop the hyphen and any whitespace right after it.
-      let j = i + 1
-      while (j < text.length && /\s/.test(text[j])) j++
-      if (j > i + 1) i = j - 1
-      continue
-    }
-    let ch = raw.toLowerCase()
-    if (/\s/.test(ch)) {
-      if (lastWasSpace) continue
-      ch = ' '
-      lastWasSpace = true
-    } else {
-      lastWasSpace = false
-    }
-    norm += ch
-    map.push(i)
+/** First offset of `node` at or after the range start (binary search over
+ * `comparePoint`, whose result is monotonic along a text node). */
+function coveredStart(range: Range, node: Text): number {
+  if (range.comparePoint(node, 0) !== -1) return 0
+  let lo = 0
+  let hi = node.length
+  while (lo < hi) {
+    const mid = (lo + hi) >> 1
+    if (range.comparePoint(node, mid) === -1) lo = mid + 1
+    else hi = mid
   }
-  return { norm, map }
+  return lo
+}
+
+/** Last offset of `node` at or before the range end. */
+function coveredEnd(range: Range, node: Text): number {
+  if (range.comparePoint(node, node.length) !== 1) return node.length
+  let lo = 0
+  let hi = node.length
+  while (lo < hi) {
+    const mid = (lo + hi + 1) >> 1
+    if (range.comparePoint(node, mid) === 1) hi = mid - 1
+    else lo = mid
+  }
+  return lo
 }
 
 /** One raw-character match range on a page. */
@@ -154,49 +160,93 @@ interface PageText {
   norm: string
   map: number[]
   rawLen: number
+  /** Text items with content — with `rawLen`, the signature the text layer
+   * must match to be painted (see `layerIsAligned`). */
+  nonEmpty: number
+}
+
+/** Whether a built text layer is consistent with the extraction (span count
+ * + char length). Inconsistent layers carry duplicated or partial text, so
+ * painting them would produce false highlights. Checked at paint time, so a
+ * highlight can go up the moment its page's layer is built. */
+function layerIsAligned(layer: Element, stats: PageText): boolean {
+  return (
+    layer.querySelectorAll('span').length === stats.nonEmpty &&
+    textNodesOf(layer).length === stats.rawLen
+  )
 }
 
 /**
  * Extracts and normalizes a page's text for search matching. Matching always
- * uses getTextContent (stable, dedup-free counts). Also reports the built
- * text layer's span/char stats so the painter only maps offsets onto layers
- * that are consistent with the extraction.
+ * uses getTextContent (stable, dedup-free counts). The page's span/char
+ * signature travels with the text, so the painter can verify a text layer
+ * against it when the layer is built (`layerIsAligned`).
  *
- * Line ends are word boundaries: a PDF's text content carries no whitespace
- * there, so the last word of a line would fuse with the first word of the next
- * ("deep" + "learning") and a phrase split across the line break could never
- * match. pdf.js flags the last item of a line (`hasEOL`) and marks the same
- * place in the text layer with a `<br>` (`isLineBreak`), so a separator is
- * added here after such items and counted there — offsets stay in sync.
+ * Line ends are word boundaries: a PDF's text carries no whitespace there, so
+ * the last word of a line would fuse with the first word of the next ("deep"
+ * + "learning"). pdf.js flags the last item of a line (`hasEOL`) and marks
+ * the same place in the text layer with a `<br>` (`isLineBreak`), so a
+ * separator is added here exactly where the layer gets one — offsets stay in
+ * sync. The layer appends a span per non-empty item and a `<br>` per hasEOL
+ * item, and a `<br>` only separates text when it directly follows a span
+ * (`textNodesOf` counts it there), which is what the loop below mirrors.
  */
-async function extractPageText(
-  scroller: HTMLDivElement | null,
-  pdfPage: PDFPageProxy,
-  page: number
-): Promise<{ text: PageText; aligned: boolean }> {
+async function extractPageText(pdfPage: PDFPageProxy, page: number): Promise<PageText> {
   const content = await pdfPage.getTextContent()
   let raw = ''
   let nonEmpty = 0
+  let lastIsSpan = false
   for (const item of content.items) {
     if (!('str' in item)) continue
-    raw += item.str
-    if (item.str !== '') nonEmpty++
-    // Only after some text: a leading marker has no span before it in the
-    // layer, so the offsets of both sides still agree.
-    if (item.hasEOL && raw !== '') raw += ' '
+    if (item.str !== '') {
+      raw += item.str
+      nonEmpty++
+      lastIsSpan = true
+    }
+    if (item.hasEOL) {
+      if (lastIsSpan) raw += ' '
+      lastIsSpan = false
+    }
   }
   const { norm, map } = normalizeForSearch(raw)
-  const text: PageText = { page, raw, norm, map, rawLen: raw.length }
+  return { page, raw, norm, map, rawLen: raw.length, nonEmpty }
+}
 
-  const layer = scroller?.querySelector<HTMLElement>(`[data-page-wrapper="${page}"] .textLayer`)
-  let domSpanCount = 0
-  let domTextLen = 0
-  if (layer) {
-    domSpanCount = layer.querySelectorAll('span').length
-    domTextLen = textNodesOf(layer).length
+/**
+ * A page's extracted text, cached per document: the citation's page scan and
+ * its whole-document fallback — and every keystroke in the search bar — reuse
+ * the extraction instead of running getTextContent again.
+ */
+async function pageTextOf(
+  cache: WeakMap<PDFDocumentProxy, Map<number, PageText>>,
+  doc: PDFDocumentProxy,
+  page: number
+): Promise<PageText> {
+  let pages = cache.get(doc)
+  if (!pages) {
+    pages = new Map()
+    cache.set(doc, pages)
   }
-  const aligned = domSpanCount === nonEmpty && domTextLen === raw.length
-  return { text, aligned }
+  const hit = pages.get(page)
+  if (hit) return hit
+  const text = await extractPageText(await doc.getPage(page), page)
+  pages.set(page, text)
+  return text
+}
+
+/**
+ * Raw end offset of a passage that starts at normalized index `at` and runs
+ * `count` normalized characters: the character after its last one, extended
+ * to the end of that word so the highlight never stops mid-word (bounded —
+ * raw text may fuse words without spaces), and clamped to the page: a passage
+ * that runs past the page ends at its bottom.
+ */
+function passageEnd(text: PageText, at: number, count: number): number {
+  const last = Math.min(at + count, text.norm.length) - 1
+  let end = last >= at ? text.map[last] + 1 : text.rawLen
+  const limit = Math.min(text.rawLen, end + 24)
+  while (end < limit && !/\s/.test(text.raw[end])) end++
+  return end
 }
 
 /** Locates a selection boundary inside a text-layer span, as a character
@@ -417,16 +467,16 @@ interface Box {
 /**
  * Rects → highlight strips that never overlap.
  *
- * The rects cover each line's font content box (ascent + descent of the
+ * The rects cover each text run's font content box (ascent + descent of the
  * fallback font), which is taller than a PDF's line pitch, so neighbouring
  * lines overlap and a translucent highlight doubles into darker bands. Rects
  * are grouped into visual lines (a vertical overlap of at least half the
- * shorter rect, or a centre inside the line), each line's runs are merged
- * horizontally when separated by at most `spaceSlack` times the line height
- * (the default, 0.3, is a space, so a column gutter stays a gap; search passes
- * 0 to keep distinct matches apart), and consecutive lines whose boxes overlap
- * are split at the midpoint — the strips abut exactly: no gap, no
- * double-painted overlap.
+ * shorter rect, or a centre inside the line); each line's runs are merged
+ * horizontally when separated by at most `spaceSlack` times the line height —
+ * the default, 0.3, is a space, so the words of a highlighted passage fuse
+ * into one continuous strip while a column gutter stays a gap — and
+ * consecutive lines whose boxes overlap are split at the midpoint, so the
+ * strips abut exactly: no gap, no double-painted overlap.
  */
 function selectionStrips(rects: Box[], spaceSlack = 0.3): Box[] {
   const sorted = [...rects].sort((a, b) => a.top - b.top || a.left - b.left)
@@ -474,9 +524,11 @@ function selectionStrips(rects: Box[], spaceSlack = 0.3): Box[] {
   return strips
 }
 
-/** Split strips that overlap both horizontally and vertically at their
+/**
+ * Split strips that overlap both horizontally and vertically at their
  * midpoint — the same rule `selectionStrips` applies within one set, here
- * across sets (e.g. two search matches on adjacent lines). In place. */
+ * across sets (e.g. two search matches on adjacent lines). In place.
+ */
 function splitOverlaps<T extends Box>(strips: T[]): void {
   const sorted = [...strips].sort((a, b) => a.top - b.top)
   for (let i = 1; i < sorted.length; i += 1) {
@@ -492,15 +544,7 @@ function splitOverlaps<T extends Box>(strips: T[]): void {
   }
 }
 
-/**
- * Highlight boxes for the part of `range` inside a text-layer span, relative
- * to `origin`: the range's client rects — the exact substring horizontally,
- * and the line's full font content box vertically (ascent + descent of the
- * fallback font). That box is taller than a PDF's line pitch, so neighbouring
- * lines overlap; `selectionStrips` splits them at the midpoint, which makes
- * the strips abut into one continuous block of highlight — no gap, no
- * double-painted band.
- */
+/** Highlight boxes for `range`'s client rects, relative to `origin`. */
 function coveredBoxes(range: Range, origin: DOMRect): Box[] {
   const boxes: Box[] = []
   for (const rect of range.getClientRects()) {
@@ -515,36 +559,7 @@ function coveredBoxes(range: Range, origin: DOMRect): Box[] {
   return boxes
 }
 
-/** First offset of `node` at or after the range start (binary search over
- * `comparePoint`, whose result is monotonic along a text node). */
-function coveredStart(range: Range, node: Text): number {
-  if (range.comparePoint(node, 0) !== -1) return 0
-  let lo = 0
-  let hi = node.length
-  while (lo < hi) {
-    const mid = (lo + hi) >> 1
-    if (range.comparePoint(node, mid) === -1) lo = mid + 1
-    else hi = mid
-  }
-  return lo
-}
-
-/** Last offset of `node` at or before the range end. */
-function coveredEnd(range: Range, node: Text): number {
-  if (range.comparePoint(node, node.length) !== 1) return node.length
-  let lo = 0
-  let hi = node.length
-  while (lo < hi) {
-    const mid = (lo + hi + 1) >> 1
-    if (range.comparePoint(node, mid) === 1) hi = mid - 1
-    else lo = mid
-  }
-  return lo
-}
-
-/** The one renderer behind every PDF highlight (search matches and the text
- * selection): strips as positioned overlay divs on a page wrapper, so both
- * always share the same geometry — same boxes in, same height out. */
+/** Paints strips as positioned overlay divs on a page wrapper. */
 function appendStrips(wrapper: HTMLElement, strips: Box[], className: string): void {
   for (const strip of strips) {
     const div = document.createElement('div')
@@ -568,15 +583,53 @@ interface LinkInfo {
  * pane width — no built-in viewer chrome. Toolbar shows the current page and
  * zoom; ⌘/Ctrl +/−/0 and Ctrl/⌘ + mouse wheel (pinch) zoom the document.
  */
-export function PdfViewer({ vaultId, relPath }: PdfViewerProps): React.JSX.Element {
+/** The page a selection starts on: the first page wrapper (in page order) the
+ * selection touches, or null when it is outside the document. */
+function selectedPage(sel: Selection, scroller: HTMLElement): number | null {
+  if (sel.rangeCount === 0) return null
+  const range = sel.getRangeAt(0)
+  for (const wrapper of scroller.querySelectorAll<HTMLElement>('[data-page-wrapper]')) {
+    if (!range.intersectsNode(wrapper)) continue
+    const n = Number(wrapper.dataset.pageWrapper)
+    return Number.isInteger(n) && n >= 1 ? n : null
+  }
+  return null
+}
+
+export function PdfViewer({
+  vaultId,
+  relPath,
+  page,
+  search,
+  len
+}: PdfViewerProps): React.JSX.Element {
   return (
     <div className="h-full w-full overflow-auto bg-neutral-200 dark:bg-neutral-900">
-      <PdfBody key={relPath} vaultId={vaultId} relPath={relPath} />
+      <PdfBody
+        key={relPath}
+        vaultId={vaultId}
+        relPath={relPath}
+        page={page}
+        search={search}
+        len={len}
+      />
     </div>
   )
 }
 
-function PdfBody({ vaultId, relPath }: { vaultId: string; relPath: string }): React.JSX.Element {
+function PdfBody({
+  vaultId,
+  relPath,
+  page: targetPage,
+  search: targetSearch,
+  len: targetLen
+}: {
+  vaultId: string
+  relPath: string
+  page?: number
+  search?: string
+  len?: number
+}): React.JSX.Element {
   const scrollerRef = useRef<HTMLDivElement>(null)
   const pageTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
   const firstPageRender = useRef(true)
@@ -616,8 +669,17 @@ function PdfBody({ vaultId, relPath }: { vaultId: string; relPath: string }): Re
   /** A pointer button is down: the user may be dragging a selection, which
    * `restoreSelection` must never clobber. */
   const pointerDownRef = useRef(false)
-  const pageAlignedRef = useRef(new Map<number, boolean>())
+  /** Scanned pages' text signatures, for the paint-time layer check. */
+  const pageStatsRef = useRef(new Map<number, PageText>())
+  /** Extracted page text per document (see `pageTextOf`). */
+  const textCacheRef = useRef(new WeakMap<PDFDocumentProxy, Map<number, PageText>>())
+  /** The tab's target page, read by the render pass to render that page first. */
+  const targetPageRef = useRef<number | undefined>(undefined)
   const healAtRef = useRef(0)
+  /** A citation's search key while its highlight is shown: re-applied after
+   * text-layer rebuilds, dropped when the user opens the search bar or
+   * presses on the document (see the scroller's pointerdown). */
+  const silentHighlightRef = useRef('')
   const [backTarget, setBackTarget] = useState<{ page: number; forward: boolean } | null>(null)
   const [backShown, setBackShown] = useState(false) // inside the 3s window
   const [backHovered, setBackHovered] = useState(false)
@@ -720,6 +782,9 @@ function PdfBody({ vaultId, relPath }: { vaultId: string; relPath: string }): Re
   // buffers and swaps them in with one synchronous paint, so a canvas is
   // never left blank mid-render (this is what eliminates the flicker).
   useEffect(() => {
+    // Read before the target-sync effect runs (effects fire in order), so
+    // the pass that loads the document already knows the page to render first.
+    targetPageRef.current = targetPage
     const scroller = scrollerRef.current
     if (!scroller || !doc) return
     let cancelled = false
@@ -745,6 +810,9 @@ function PdfBody({ vaultId, relPath }: { vaultId: string; relPath: string }): Re
         wrapper.style.width = `${displayWidth}px`
         rescaleTextLayer(wrapper, displayWidth)
       })
+      // The highlight overlays live in page coordinates: re-measure them
+      // against the rescaled layers, as the zoom effect does.
+      if (searchOpenRef.current || silentHighlightRef.current !== '') applySearchRef.current()
       paintSelectionRef.current()
     }
 
@@ -760,6 +828,10 @@ function PdfBody({ vaultId, relPath }: { vaultId: string; relPath: string }): Re
       rebuildingRef.current = true
       try {
         container.replaceChildren()
+        // A live rescale (rescaleTextLayer) leaves a CSS scale on the container
+        // as a stopgap for the OLD spans; this layer is built at the new size,
+        // so drop it first — the paint below measures the layer as displayed.
+        container.style.transform = 'none'
         container.style.width = `${viewport.width}px`
         container.style.height = `${viewport.height}px`
         container.style.setProperty('--scale-factor', String(viewport.scale))
@@ -826,7 +898,7 @@ function PdfBody({ vaultId, relPath }: { vaultId: string; relPath: string }): Re
             prevLineTop = node.offsetTop
           }
         }
-        if (searchOpenRef.current) applySearchRef.current()
+        if (searchOpenRef.current || silentHighlightRef.current !== '') applySearchRef.current()
       } finally {
         rebuildingRef.current = false
       }
@@ -857,7 +929,15 @@ function PdfBody({ vaultId, relPath }: { vaultId: string; relPath: string }): Re
       const run = async (): Promise<void> => {
         const stale = (): boolean => cancelled || token !== renderToken
         try {
-          for (let n = 1; n <= doc.numPages; n++) {
+          // The cited page first when the viewer opened at a target, so its
+          // highlight is painted before the rest of the document has rendered.
+          const first = targetPageRef.current
+          const order = Array.from({ length: doc.numPages }, (_, i) => i + 1)
+          if (first !== undefined && first >= 1 && first <= order.length) {
+            order.splice(order.indexOf(first), 1)
+            order.unshift(first)
+          }
+          for (const n of order) {
             if (stale()) return
             try {
               const pdfPage = await doc.getPage(n)
@@ -928,10 +1008,16 @@ function PdfBody({ vaultId, relPath }: { vaultId: string; relPath: string }): Re
             }
           }
           if (stale()) return
-          scroller.scrollTop = ratio * scroller.scrollHeight
-          // Text layers may have been rebuilt while a search was live — resync
-          // the search so its offsets match the settled DOM.
-          if (searchOpenRef.current) void runSearch(searchQueryRef.current)
+          // Text layers were rebuilt: re-apply the stored matches (their raw
+          // offsets are unchanged; the paint-time layer check handles the new
+          // DOM) — no re-scan. A live citation highlight keeps the view on its
+          // match; otherwise keep the reading position roughly stable.
+          if (silentHighlightRef.current !== '' && matchesRef.current.length > 0) {
+            goToMatch(Math.max(0, activeMatchRef.current))
+          } else {
+            scroller.scrollTop = ratio * scroller.scrollHeight
+          }
+          if (searchOpenRef.current || silentHighlightRef.current !== '') applySearchRef.current()
         } finally {
           // A superseded run leaves the flag to its successor.
           if (!stale()) {
@@ -1019,6 +1105,7 @@ function PdfBody({ vaultId, relPath }: { vaultId: string; relPath: string }): Re
   }, [page])
 
   const clearSearchHighlights = useCallback((): void => {
+    searchTokenRef.current += 1 // abort an in-flight scan before it repaints
     matchesRef.current = []
     activeMatchRef.current = -1
     setMatchInfo({ total: 0, current: 0 })
@@ -1045,6 +1132,8 @@ function PdfBody({ vaultId, relPath }: { vaultId: string; relPath: string }): Re
       if (!(e.metaKey || e.ctrlKey)) return
       if (e.key === 'f') {
         e.preventDefault()
+        // The user's search takes over from a citation's silent highlight.
+        silentHighlightRef.current = ''
         searchOpenRef.current = true
         setSearchOpen(true)
         searchInputRef.current?.focus()
@@ -1105,6 +1194,9 @@ function PdfBody({ vaultId, relPath }: { vaultId: string; relPath: string }): Re
       wrapper.style.width = `${displayWidth}px`
       rescaleTextLayer(wrapper, displayWidth)
     })
+    // The highlight overlays live in page coordinates; re-measure them against
+    // the rescaled text layers until the crisp rebuild replaces them.
+    if (searchOpenRef.current || silentHighlightRef.current !== '') applySearchRef.current()
     // The selection overlays live in page coordinates; re-measure them against
     // the rescaled text layer.
     paintSelectionRef.current()
@@ -1168,11 +1260,12 @@ function PdfBody({ vaultId, relPath }: { vaultId: string; relPath: string }): Re
   // DOM Ranges), then paints them as absolutely-positioned overlays —
   // pixel-accurate at the current zoom, and re-applied whenever zoom/rebuild
   // refreshes the text layers. Each match's boxes go through
-  // `selectionStrips`: grouped into lines, each line a full-height strip, and
-  // neighbouring lines split at the midpoint so they abut into one continuous
-  // block — never a rectangle spanning two lines, never a double-painted
-  // band; a final pass applies the same split across matches on adjacent
-  // lines. The active match is appended last so it paints on top.
+  // `selectionStrips`: grouped into lines, a line's words fused across word
+  // gaps (so the spaces of the passage are highlighted too), neighbouring
+  // lines split at the midpoint so they abut into one continuous block —
+  // never a gap between lines, never a double-painted band; a final pass
+  // applies the same split across matches on adjacent lines. The active match
+  // is appended last so it paints on top.
   const applySearchHighlights = useCallback((): void => {
     const scroller = scrollerRef.current
     scroller?.querySelectorAll('.search-highlight').forEach((el) => el.remove())
@@ -1184,16 +1277,18 @@ function PdfBody({ vaultId, relPath }: { vaultId: string; relPath: string }): Re
       match.dom = []
       const active = idx === activeMatchRef.current
       for (const piece of match.pieces) {
-        const aligned = pageAlignedRef.current.get(piece.page)
         const wrapper = scroller.querySelector<HTMLDivElement>(
           `[data-page-wrapper="${piece.page}"]`
         )
         const layer = wrapper?.querySelector<HTMLElement>('.textLayer')
+        const stats = pageStatsRef.current.get(piece.page)
         // Paint only layers verified consistent with the extraction (span
-        // count + char length). Inconsistent layers carry duplicated or
-        // partial text — skipping avoids false highlights; the rebuild
-        // below heals them.
-        if (aligned === false || !wrapper || !layer) {
+        // count + char length) — checked here, so a highlight goes up as soon
+        // as its page's layer is built. Not built yet: nothing to do (the
+        // layer's builder re-applies). Built but inconsistent: the layer
+        // carries duplicated or partial text, so skip it and rebuild below.
+        const aligned = layer && stats !== undefined ? layerIsAligned(layer, stats) : undefined
+        if (aligned !== true || !wrapper || !layer) {
           if (aligned === false) needsRebuild = true
           continue
         }
@@ -1203,8 +1298,11 @@ function PdfBody({ vaultId, relPath }: { vaultId: string; relPath: string }): Re
           match.dom.push(range)
           boxes.push(...coveredBoxes(range, wrapRect))
         }
+        // Half a line box of slack: wider than any word space (LaTeX's
+        // Computer Modern space is a third of an em), narrower than a column
+        // gutter — so the passage's words fuse, and only its words.
         const strips = perWrapper.get(wrapper) ?? []
-        strips.push(...selectionStrips(boxes, 0).map((strip) => ({ ...strip, active })))
+        strips.push(...selectionStrips(boxes, 0.5).map((strip) => ({ ...strip, active })))
         perWrapper.set(wrapper, strips)
       }
     }
@@ -1274,37 +1372,29 @@ function PdfBody({ vaultId, relPath }: { vaultId: string; relPath: string }): Re
     [applySearchHighlights]
   )
 
-  // Scans every page's text for the query (including hyphen-split words that
-  // straddle a page boundary) and stores highlight rects in page percentages.
-  // Token-checked so stale scans abort mid-flight.
-  const runSearch = useCallback(
-    async (rawQuery: string): Promise<void> => {
-      const token = ++searchTokenRef.current
-      matchesRef.current = []
-      activeMatchRef.current = -1
-      pageAlignedRef.current.clear()
-      const needle = normalizeForSearch(rawQuery).norm
-      if (!doc || !needle) {
-        applySearchHighlights()
-        setMatchInfo({ total: 0, current: 0 })
-        return
-      }
+  // Scans the given pages' normalized text for `needle` and returns the
+  // matches as raw ranges — including hyphen-split words that straddle a page
+  // boundary — or null when a newer search superseded this scan mid-flight.
+  // `span` is how many normalized characters the passage covers from a match
+  // (the needle's own length for a plain search): a longer span stretches the
+  // match over the whole cited passage.
+  const scan = useCallback(
+    async (needle: string, span: number, pages: number[]): Promise<SearchMatch[] | null> => {
+      if (!doc) return []
+      const token = searchTokenRef.current
       const results: SearchMatch[] = []
       let prev: PageText | null = null
-      for (let p = 1; p <= doc.numPages; p++) {
-        if (token !== searchTokenRef.current) return
+      for (const p of pages) {
+        if (token !== searchTokenRef.current) return null
         let text: PageText
         try {
-          const pdfPage = await doc.getPage(p)
-          if (token !== searchTokenRef.current) return
-          const extracted = await extractPageText(scrollerRef.current, pdfPage, p)
-          text = extracted.text
-          pageAlignedRef.current.set(p, extracted.aligned)
-          if (token !== searchTokenRef.current) return
+          text = await pageTextOf(textCacheRef.current, doc, p)
         } catch {
           prev = null // page unreadable — skip it (and any boundary chain)
           continue
         }
+        if (token !== searchTokenRef.current) return null
+        pageStatsRef.current.set(p, text)
         // Matches fully inside this page.
         let from = 0
         for (;;) {
@@ -1312,7 +1402,16 @@ function PdfBody({ vaultId, relPath }: { vaultId: string; relPath: string }): Re
           if (at === -1) break
           from = at + 1
           results.push({
-            pieces: [{ page: p, start: text.map[at], end: text.map[at + needle.length - 1] + 1 }],
+            pieces: [
+              {
+                page: p,
+                start: text.map[at],
+                end:
+                  span > needle.length
+                    ? passageEnd(text, at, span)
+                    : text.map[at + needle.length - 1] + 1
+              }
+            ],
             dom: []
           })
         }
@@ -1322,17 +1421,22 @@ function PdfBody({ vaultId, relPath }: { vaultId: string; relPath: string }): Re
           // Only the last split point counts, and only when the previous page
           // visually ends with a hyphen and resumes with a lowercase letter
           // — otherwise coincidental head/tail pairs would be flagged.
-          if (!/^[a-z\u00e0-\u00f6\u00f8-\u00ff]/.test(text.raw)) {
+          if (!/^[a-z\u00e0-\u00f6\u00f8-\u00ff]/.test(text.raw.trimStart())) {
             prev = text
             continue
           }
           for (let s = 1; s < needle.length; s++) {
             if (!prev.norm.endsWith(needle.slice(0, s))) continue
             if (!text.norm.startsWith(needle.slice(s))) continue
+            const tail = needle.length - s
             results.push({
               pieces: [
                 { page: prev.page, start: prev.map[prev.norm.length - s], end: prev.rawLen },
-                { page: p, start: text.map[0], end: text.map[needle.length - s - 1] + 1 }
+                {
+                  page: p,
+                  start: text.map[0],
+                  end: span > needle.length ? passageEnd(text, 0, span - s) : text.map[tail - 1] + 1
+                }
               ],
               dom: []
             })
@@ -1341,13 +1445,53 @@ function PdfBody({ vaultId, relPath }: { vaultId: string; relPath: string }): Re
         }
         prev = text
       }
-      if (token !== searchTokenRef.current) return
+      return results
+    },
+    [doc]
+  )
+
+  // Searches the document for the query and shows the matches. `pages`
+  // restricts the scan — a citation knows its page, so it pays one text
+  // extraction instead of one per page — and `quoteLen` (a citation entry's
+  // `len`) says how long the cited passage is, so the highlight covers all of
+  // it where the key alone covers only its first words. For a citation an
+  // empty result falls back to the whole document (the key may sit on the
+  // next page) and then to shorter heads of the key, on the cited page only
+  // (the quote may straddle a stream-order oddity — a footnote or an inline
+  // formula interleaved between two of its lines): a few matched words beat
+  // none, but a short phrase recurs across a document, so it must not lead
+  // the view elsewhere; such a head is stretched to the key's length — the
+  // same passage, whatever made the full key miss. Cached page text keeps
+  // these retries to string searches.
+  const runSearch = useCallback(
+    async (rawQuery: string, pages?: number[], quoteLen?: number): Promise<void> => {
+      const token = ++searchTokenRef.current
+      matchesRef.current = []
+      activeMatchRef.current = -1
+      pageStatsRef.current.clear()
+      const needle = normalizeForSearch(rawQuery).norm
+      if (!doc || !needle) {
+        applySearchHighlights()
+        setMatchInfo({ total: 0, current: 0 })
+        return
+      }
+      const span = Math.max(needle.length, quoteLen ?? 0)
+      const everywhere = Array.from({ length: doc.numPages }, (_, i) => i + 1)
+      let results = await scan(needle, span, pages ?? everywhere)
+      if (results && results.length === 0 && pages !== undefined) {
+        results = await scan(needle, span, everywhere)
+        for (const head of [48, 32, 24]) {
+          if (!results || results.length > 0 || needle.length <= head) break
+          results = await scan(needle.slice(0, head), span, pages)
+        }
+      }
+      if (!results || token !== searchTokenRef.current) return
       matchesRef.current = results
       applySearchHighlights()
       if (results.length) goToMatch(0)
       else setMatchInfo({ total: 0, current: 0 })
     },
-    [doc, goToMatch, applySearchHighlights]
+    [doc, scan, goToMatch, applySearchHighlights]
   )
 
   // Live search: re-run (debounced) as the query changes.
@@ -1507,7 +1651,39 @@ function PdfBody({ vaultId, relPath }: { vaultId: string; relPath: string }): Re
     }
   }, [])
 
-  const jumpToPage = (n: number): void => {
+  // Report the text selection as a citable payload so the native context menu
+  // can offer "Copy as citation" (main keeps it; see ipc.ts). Debounced:
+  // selectionchange fires continuously during a drag. Only changes are sent.
+  useEffect(() => {
+    let timer: number | undefined
+    let last: PdfCitationPayload | null | undefined
+    const report = (): void => {
+      window.clearTimeout(timer)
+      timer = window.setTimeout(() => {
+        const scroller = scrollerRef.current
+        const sel = document.getSelection()
+        let payload: PdfCitationPayload | null = null
+        if (scroller && sel && !sel.isCollapsed && sel.rangeCount > 0) {
+          const text = buildSelectionText(sel, scroller)
+          const at = selectedPage(sel, scroller)
+          if (text !== null && text.trim() !== '' && at !== null) {
+            payload = { pdf: relPath, page: at, quote: text }
+          }
+        }
+        if (payload?.page === last?.page && payload?.quote === last?.quote) return
+        last = payload
+        void window.api.app.setPdfCitation(payload)
+      }, 150)
+    }
+    document.addEventListener('selectionchange', report)
+    return () => {
+      document.removeEventListener('selectionchange', report)
+      window.clearTimeout(timer)
+      void window.api.app.setPdfCitation(null)
+    }
+  }, [relPath])
+
+  const jumpToPage = useCallback((n: number): void => {
     const scroller = scrollerRef.current
     const wrapper = scroller?.querySelector<HTMLDivElement>(`[data-page-wrapper="${n}"]`)
     if (!scroller || !wrapper) return
@@ -1517,7 +1693,28 @@ function PdfBody({ vaultId, relPath }: { vaultId: string; relPath: string }): Re
       scroller.scrollTop -
       12
     scroller.scrollTop = Math.max(0, top)
-  }
+  }, [])
+
+  // A citation (or a restored session) targets a page — and, for a citation,
+  // a passage: scroll there once the document's page wrappers exist, and run
+  // the passage's search key as a search without opening the bar, so the
+  // existing highlight overlays light the passage up and the view scrolls to
+  // it. Re-run whenever the target changes.
+  useEffect(() => {
+    silentHighlightRef.current = targetSearch ?? ''
+    targetPageRef.current = targetPage
+    if (doc === null) return
+    if (targetPage !== undefined) jumpToPage(targetPage)
+    if (silentHighlightRef.current !== '') {
+      // Only the cited page is scanned; the search falls back to the whole
+      // document when the key is not found there.
+      void runSearch(
+        silentHighlightRef.current,
+        targetPage !== undefined ? [targetPage] : undefined,
+        targetLen
+      )
+    }
+  }, [targetPage, targetSearch, targetLen, doc, jumpToPage, runSearch])
 
   const commitPageEdit = (): void => {
     if (pageCancelRef.current) {
@@ -1570,6 +1767,8 @@ function PdfBody({ vaultId, relPath }: { vaultId: string; relPath: string }): Re
           className={`${btnIcon} absolute right-2`}
           title="Search in PDF (⌘F)"
           onClick={() => {
+            // The user's search takes over from a citation's silent highlight.
+            silentHighlightRef.current = ''
             searchOpenRef.current = true
             setSearchOpen(true)
           }}
@@ -1630,7 +1829,19 @@ function PdfBody({ vaultId, relPath }: { vaultId: string; relPath: string }): Re
           </button>
         </div>
       )}
-      <div ref={scrollerRef} className="min-h-0 flex-1 overflow-auto">
+      <div
+        ref={scrollerRef}
+        className="min-h-0 flex-1 overflow-auto"
+        onPointerDown={() => {
+          // Any press on the document — a click, a drag to select text, a
+          // right-click — retires the citation's silent highlight: the user
+          // has taken over. (The search bar's own highlights stay; closing
+          // the bar clears them.)
+          if (silentHighlightRef.current === '') return
+          silentHighlightRef.current = ''
+          clearSearchHighlights()
+        }}
+      >
         {error ? (
           <div className="flex h-full items-center justify-center px-8 text-sm text-ink-soft">
             Unable to load this PDF — {error}
