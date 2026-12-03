@@ -990,6 +990,203 @@ textarea.md-property-input {
   }
 }
 
+/* Math block (Notion-style): the rendered equation in the note, centered in
+   KaTeX's fonts; clicking the block opens the LaTeX input in a popup below
+   it (MathBlock.tsx). An empty block shows a placeholder; a source that does
+   not parse yet is shown as plain text until it does.
+   BlockNote's `.bn-block-content` is a flex row, in which the block would
+   shrink to the equation's width with nothing to center in — so the block
+   takes the full line itself. */
+.md-wysiwyg-body .rd-math {
+  position: relative;
+  width: 100%;
+  padding: 2px 8px;
+  border-radius: 6px;
+  text-align: center;
+  cursor: pointer;
+}
+
+.md-wysiwyg-body .rd-math:hover {
+  background: var(--surface-raised);
+}
+
+/* `data-align` (MathBlock.tsx): the placeholder and the raw source follow
+   it, and so does the equation's flex row below. Centered is the default. */
+.md-wysiwyg-body .rd-math[data-align='left'] {
+  text-align: left;
+}
+
+.md-wysiwyg-body .rd-math[data-align='right'] {
+  text-align: right;
+}
+
+.md-wysiwyg-body .rd-math-eqn {
+  font-size: 1.05em;
+}
+
+/* A wide equation scrolls within its line instead of running off the screen.
+   A flex row with `safe center`: centered while it fits, flush with the start
+   once it overflows so the scroll reaches the whole equation (plain
+   `text-align: center` would push the start out of reach). */
+.md-wysiwyg-body .rd-math-eqn .katex-display {
+  margin: 0.6em 0;
+  display: flex;
+  justify-content: safe center;
+  overflow-x: auto;
+  overflow-y: hidden;
+}
+
+.md-wysiwyg-body .rd-math-eqn .katex-display > .katex {
+  flex-shrink: 0;
+}
+
+.md-wysiwyg-body .rd-math[data-align='left'] .rd-math-eqn .katex-display {
+  justify-content: flex-start;
+}
+
+.md-wysiwyg-body .rd-math[data-align='right'] .rd-math-eqn .katex-display {
+  /* `safe`: an over-wide equation starts flush left, so the scroll reaches it all. */
+  justify-content: safe flex-end;
+}
+
+.md-wysiwyg-body .rd-math-placeholder {
+  padding: 0.6em 0;
+  color: var(--ink-soft);
+  font-style: italic;
+  text-align: center;
+}
+
+.md-wysiwyg-body .rd-math-raw {
+  padding: 0.5em 0;
+  color: var(--ink-soft);
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-size: 0.9em;
+  text-align: left;
+  white-space: pre-wrap;
+}
+
+/* The LaTeX input: a popup under the block (positioned in MathBlock.tsx)
+   with a transparent backdrop behind it that closes it on click. */
+.rd-math-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 59;
+}
+
+.rd-math-editor {
+  position: fixed;
+  z-index: 60;
+  display: flex;
+  flex-direction: column;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--surface);
+  box-shadow: 0 8px 24px rgb(0 0 0 / 25%);
+  overflow: hidden;
+}
+
+.rd-math-input {
+  width: 100%;
+  min-height: 64px;
+  max-height: 320px;
+  padding: 10px 12px;
+  border: none;
+  outline: none;
+  resize: none;
+  background: transparent;
+  color: var(--ink);
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-size: 13px;
+  line-height: 1.5;
+}
+
+.rd-math-editor-footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 6px 8px 6px 12px;
+  border-top: 1px solid var(--line);
+  background: var(--surface-raised);
+}
+
+.rd-math-hint {
+  font-size: 12px;
+  color: var(--ink-soft);
+}
+
+/* The footer's right side: the alignment choice of a block equation, then Done. */
+.rd-math-editor-actions {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.rd-math-align {
+  display: flex;
+  gap: 2px;
+}
+
+.rd-math-align-btn {
+  display: inline-flex;
+  padding: 4px;
+  border: none;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--ink-soft);
+  cursor: pointer;
+}
+
+.rd-math-align-btn:hover {
+  background: var(--surface);
+  color: var(--ink);
+}
+
+.rd-math-align-btn.active {
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+
+.rd-math-done {
+  padding: 4px 12px;
+  border: none;
+  border-radius: 6px;
+  background: var(--accent);
+  color: #ffffff;
+  font-size: 12.5px;
+  font-weight: 500;
+  cursor: pointer;
+}
+
+.rd-math-done:hover {
+  background: var(--accent-hover);
+}
+
+/* Inline equation (`$x$`): the rendered equation flows with the text, at the
+   text's size; click opens the same LaTeX input. Empty: a gray `fx` chip. */
+.md-wysiwyg-body .rd-imath {
+  border-radius: 4px;
+  cursor: pointer;
+}
+
+.md-wysiwyg-body .rd-imath:hover {
+  background: var(--surface-raised);
+}
+
+.md-wysiwyg-body .rd-imath-empty {
+  padding: 0 5px;
+  border: 1px dashed var(--line);
+  border-radius: 4px;
+  color: var(--ink-soft);
+  font-size: 0.8em;
+  font-style: italic;
+}
+
+.md-wysiwyg-body .rd-imath-raw {
+  color: var(--ink-soft);
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-size: 0.9em;
+}
+
 /* No indent-guide lines anywhere in the editor: indented/nested blocks must
    not get the vertical line on their left. BlockNote draws it as a ::before
    border on every block inside a nested block group; `display: none` +

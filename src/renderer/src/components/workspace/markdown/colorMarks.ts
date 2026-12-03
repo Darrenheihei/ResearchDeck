@@ -20,6 +20,9 @@
  *   - text color            → `<span style="color: red;">text</span>`
  *   - superscript/subscript → `<sup>text</sup>` / `<sub>text</sub>`
  *   - citation `n`          → `[^n]`, a reference entry's label → `[^n]:`
+ *   - an inline equation    → `$x$`, its LaTeX hex-encoded in the sentinel so
+ *                             the serializer's markdown escaping cannot
+ *                             touch it (a `\frac` must stay a `\frac`)
  * The palette keys double as CSS color keywords, which keeps the file readable
  * and lets Obsidian render the spans. Blocks without any of these skip the
  * copy and go straight to BlockNote's serializer.
@@ -28,10 +31,11 @@
  * `==text==` and `<mark>` are rewritten to the same `<span style>` HTML
  * (BlockNote's HTML parser maps those color names back onto the
  * `backgroundColor` / `textColor` styles), a `[^n]` reference and a line's
- * leading `[^n]:` become the markers the citation inline contents parse, and
- * `<sup>`/`<sub>` are parsed by the script styles themselves (ScriptStyles.ts);
- * hex/rgb colors from other tools are normalized to palette keys afterwards so
- * the toolbar reflects them and the dark theme palette applies.
+ * leading `[^n]:` become the markers the citation inline contents parse, an
+ * inline `$x$` becomes the inline equation's marker, and `<sup>`/`<sub>` are
+ * parsed by the script styles themselves (ScriptStyles.ts); hex/rgb colors
+ * from other tools are normalized to palette keys afterwards so the toolbar
+ * reflects them and the dark theme palette applies.
  */
 
 import {
@@ -40,6 +44,7 @@ import {
   citationHtml,
   referenceLabelHtml
 } from './citation'
+import { INLINE_MATH_RE, inlineMathHtml, inlineMathLatex } from './MathBlock'
 
 /** The slice of the editor the conversions need. `blocksToMarkdownLossy` takes
  * `never[]` because BlockNote declares it as an arrow property (strict
@@ -86,6 +91,28 @@ const CITATION_SENTINEL_RE = /\u27e6c:(\d+)\u27e7/g
 const REFERENCE_LABEL_SENTINEL_RE = /\u27e6r:(\d+)\u27e7/g
 /** A superscript (`s`) or subscript (`u`) run's sentinel → `<sup>`/`<sub>`. */
 const SCRIPT_SENTINEL_RE = /\u27e6([su])\u27e7([^\u27e6\u27e7]*)\u27e6\/\u27e7/g
+/** An inline equation's sentinel (see `withColorSentinels`) → `$x$`. The
+ * LaTeX travels as hex, which the markdown serializer leaves alone. */
+const INLINE_MATH_SENTINEL_RE = /\u27e6m:([0-9a-f]*)\u27e7/g
+
+/** An `inlineMath` inline node's LaTeX (`$x$`, see MathBlock.tsx), or null. */
+function inlineMathSource(item: LooseInlineItem): string | null {
+  if (item.type !== 'inlineMath') return null
+  const latex = (item.props as Record<string, unknown> | undefined)?.['latex']
+  return typeof latex === 'string' ? latex : ''
+}
+
+function toHex(text: string): string {
+  return Array.from(new TextEncoder().encode(text), (byte) =>
+    byte.toString(16).padStart(2, '0')
+  ).join('')
+}
+
+function fromHex(hex: string): string {
+  const bytes = new Uint8Array(hex.length / 2)
+  for (let i = 0; i < bytes.length; i += 1) bytes[i] = parseInt(hex.slice(i * 2, i * 2 + 2), 16)
+  return new TextDecoder().decode(bytes)
+}
 
 function isColor(value: unknown): value is string {
   return typeof value === 'string' && value !== '' && value !== 'default'
@@ -143,13 +170,17 @@ function referenceLabelId(item: LooseInlineItem): string | null {
 }
 
 /** True when the block carries anything the lossy serializer would drop: a
- * colored run, a citation node, a reference entry's label node or a
- * superscript/subscript run. */
+ * colored run, a citation node, a reference entry's label node, an inline
+ * equation or a superscript/subscript run. */
 function hasColorRun(block: LooseColorBlock): boolean {
   let found = false
   forEachInlineItem(block, (item) => {
     if (found) return
-    if (citationId(item) !== null || referenceLabelId(item) !== null) {
+    if (
+      citationId(item) !== null ||
+      referenceLabelId(item) !== null ||
+      inlineMathSource(item) !== null
+    ) {
       found = true
       return
     }
@@ -183,6 +214,11 @@ function withColorSentinels(block: LooseColorBlock): LooseColorBlock | null {
     const label = referenceLabelId(item)
     if (label !== null) {
       replace({ type: 'text', text: `${OPEN}r:${label}${CLOSE}`, styles: {} })
+      return
+    }
+    const math = inlineMathSource(item)
+    if (math !== null) {
+      replace({ type: 'text', text: `${OPEN}m:${toHex(math)}${CLOSE}`, styles: {} })
       return
     }
     if (item.type !== 'text' || typeof item.text !== 'string') return
@@ -236,10 +272,17 @@ function expandColorSentinels(markdown: string): string {
     if (next === out) break
     out = next
   }
-  return out
-    .replace(CITATION_SENTINEL_RE, '[^$1]')
-    .replace(REFERENCE_LABEL_SENTINEL_RE, '[^$1]:')
-    .replace(LEFTOVER_RE, '')
+  return (
+    out
+      .replace(CITATION_SENTINEL_RE, '[^$1]')
+      .replace(REFERENCE_LABEL_SENTINEL_RE, '[^$1]:')
+      // `$x$`; a `$` inside the LaTeX is escaped so it survives the reload.
+      // An empty equation (nothing in the file) simply goes away.
+      .replace(INLINE_MATH_SENTINEL_RE, (_match, hex: string) =>
+        hex === '' ? '' : `$${fromHex(hex).replace(/\$/g, '\\$')}$`
+      )
+      .replace(LEFTOVER_RE, '')
+  )
 }
 
 /** One block as markdown, with colored runs kept (see the module doc). */
@@ -268,6 +311,9 @@ const HIGHLIGHT_RE = /(?<![=A-Za-z0-9/])==(\S(?:[\s\S]*?\S)?)==(?![=A-Za-z0-9])/
 function expandHighlightPart(part: string): string {
   return (
     part
+      // Inline math first, so a `==` inside an equation is never read as a
+      // highlight delimiter.
+      .replace(INLINE_MATH_RE, (_match, source: string) => inlineMathHtml(inlineMathLatex(source)))
       .replace(/<mark(?:\s[^>]*)?>/gi, HIGHLIGHT_OPEN)
       .replace(/<\/mark\s*>/gi, '</span>')
       .replace(HIGHLIGHT_RE, `${HIGHLIGHT_OPEN}$1</span>`)
@@ -281,7 +327,8 @@ function expandHighlightPart(part: string): string {
  * inline code spans (which must keep their literal `==`). A definition line's
  * leading `[^n]:` — recognized at the line start only, so a `[^n]:` inside a
  * code span or mid-line stays literal — becomes the reference label marker
- * (shown as `[n]`, written back as `[^n]:`). */
+ * (shown as `[n]`, written back as `[^n]:`). An inline `$x$` becomes the
+ * inline equation's marker; in code it stays a literal `$`. */
 export function expandHighlightSyntax(markdown: string): string {
   let inFence = false
   return markdown

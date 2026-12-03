@@ -8,14 +8,16 @@ import {
   useComponentsContext,
   usePortalElement
 } from '@blocknote/react'
-import { Eraser } from 'lucide-react'
+import { Eraser, Sigma } from 'lucide-react'
 import { SubscriptIcon, SuperscriptIcon } from '../../icons'
+import { makeInlineEquation, selectionLatex } from './MathBlock'
+import type { BodyEditor } from './CalloutBlock'
 
 /**
  * The text-selection formatting toolbar, rebuilt from BlockNote's own toolbar
  * components with the complete set of inline formats the editor supports:
  * bold, italic, underline, strike, code, superscript, subscript, text color,
- * background color, link, and clear formatting.
+ * background color, link, inline equation, and clear formatting.
  *
  * Why not the default toolbar: it has no inline-code button, no clear-format
  * button, and hides the two color pickers inside a single combined dropdown.
@@ -292,6 +294,35 @@ function ScriptStyleButton({ type }: { type: 'superscript' | 'subscript' }): Rea
   )
 }
 
+/**
+ * Turns the selected text into an inline equation (Notion's √x): the text
+ * becomes the LaTeX of an inline equation replacing it; a bare caret gets an
+ * empty one with its input open. Disabled when the selection spans blocks,
+ * which a single inline node cannot replace. See MathBlock.tsx.
+ */
+function InlineEquationButton(): React.JSX.Element {
+  const Components = useComponentsContext()!
+  const editor = useBlockNoteEditor()!
+  // The toolbar's editor is typed with BlockNote's default schema; the
+  // inline equation is the body schema's own (MathBlock.tsx).
+  const mathEditor = editor as unknown as BodyEditor
+  const latex = selectionLatex(mathEditor)
+  return (
+    <Components.FormattingToolbar.Button
+      className="bn-button"
+      label="Inline equation"
+      mainTooltip="Inline equation"
+      icon={<Sigma size={20} />}
+      isDisabled={latex === null}
+      onClick={() => {
+        if (!makeInlineEquation(mathEditor)) return
+        // An empty equation opens its input, which holds the focus itself.
+        if (latex !== '') editor.focus()
+      }}
+    />
+  )
+}
+
 /** The toolbar contents: all inline formats, in toolbar order. */
 export function CustomFormattingToolbar(): React.JSX.Element {
   return (
@@ -305,6 +336,7 @@ export function CustomFormattingToolbar(): React.JSX.Element {
       <ScriptStyleButton type="subscript" />
       <ColorMenuButton kind="text" />
       <ColorMenuButton kind="background" />
+      <InlineEquationButton />
       <CreateLinkButton />
       <ClearFormatButton />
     </FormattingToolbar>

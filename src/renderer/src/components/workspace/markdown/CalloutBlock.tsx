@@ -16,6 +16,7 @@ import type { LucideIcon } from 'lucide-react'
 import { CALLOUT_COLORS, CALLOUT_ICONS, CALLOUT_TITLES } from './dataTypes/callout'
 import './dataTypes/callout.css'
 import { QaAnswerBlockSpec, QaBlockSpec } from './QaBlock'
+import { InlineMathSpec, MathBlockSpec, mathAlign, mathSource } from './MathBlock'
 import { blockToMarkdown, parseMarkdownWithColors } from './colorMarks'
 import { CitationInlineSpec, ReferenceLabelSpec } from './CitationInline'
 import { SubscriptSpec, SuperscriptSpec } from './ScriptStyles'
@@ -344,14 +345,25 @@ const CalloutBlockSpec = createReactBlockSpec(calloutConfig, {
 })
 
 /** The note-body editor schema: BlockNote defaults plus the callout and
- * Q&A blocks (both converted by the pre-parser below), the citation inline
- * contents — a `[^n]` footnote reference and the `[^n]:` label of a reference
- * entry; see CitationInline.tsx — and the superscript/subscript text styles
- * (`<sup>`/`<sub>` in the file; see ScriptStyles.ts). `qaAnswer` is the divider
- * block between a Q&A card's question lines and its answer lines. */
+ * Q&A blocks (both converted by the pre-parser below), the math block (a
+ * `$$` fence; see MathBlock.tsx), the citation inline contents — a `[^n]`
+ * footnote reference and the `[^n]:` label of a reference entry; see
+ * CitationInline.tsx — the inline equation (`$x$`; MathBlock.tsx), and the
+ * superscript/subscript text styles (`<sup>`/`<sub>` in the file; see
+ * ScriptStyles.ts). `qaAnswer` is the divider block between a Q&A card's
+ * question lines and its answer lines. */
 export const bodySchema = BlockNoteSchema.create().extend({
-  blockSpecs: { callout: CalloutBlockSpec(), qa: QaBlockSpec(), qaAnswer: QaAnswerBlockSpec() },
-  inlineContentSpecs: { citation: CitationInlineSpec, referenceLabel: ReferenceLabelSpec },
+  blockSpecs: {
+    callout: CalloutBlockSpec(),
+    qa: QaBlockSpec(),
+    qaAnswer: QaAnswerBlockSpec(),
+    math: MathBlockSpec()
+  },
+  inlineContentSpecs: {
+    citation: CitationInlineSpec,
+    referenceLabel: ReferenceLabelSpec,
+    inlineMath: InlineMathSpec
+  },
   styleSpecs: { superscript: SuperscriptSpec, subscript: SubscriptSpec }
 })
 
@@ -402,9 +414,10 @@ export function qaSlashMenuItem(editor: BodyEditor): DefaultReactSuggestionItem 
 }
 
 /** Load: parse the note body markdown line by line, promoting contiguous
- * `> [!type] Title` quote runs into callout blocks. Their inner lines are
- * recursively parsed, so nested block types (code blocks, lists, even other
- * callouts) inside a callout survive save/load round-trips. */
+ * `> [!type] Title` quote runs into callout blocks and `$$` fences into math
+ * blocks. Callout lines are recursively parsed, so nested block types (code
+ * blocks, lists, even other callouts) inside a callout survive save/load
+ * round-trips. */
 export function parseCalloutsFromMarkdown(editor: BodyEditor, markdown: string): LooseBlock[] {
   return parseSegments(editor, markdown.split('\n'))
 }
@@ -412,11 +425,89 @@ export function parseCalloutsFromMarkdown(editor: BodyEditor, markdown: string):
 const CALLOUT_LINE_RE = /^> ?/
 const CALLOUT_MARKER_LINE_RE = /^\[!([A-Za-z-]+)\]([+-]?) ?(.*)$/
 const FENCE_RE = /^\s*```/
+/** `$$x$$` on a single line: a math block whose source is `x`. */
+const MATH_LINE_RE = /^\s*\$\$(.*)\$\$\s*$/
+/** A `$$` line on its own: opens or closes a math block. */
+const MATH_FENCE_RE = /^\s*\$\$\s*$/
+/** The text before a `$$` that closes a math block at the end of a line. */
+const MATH_TAIL_RE = /^(.*)\$\$\s*$/
 /** `[!ans]` at a line start (tolerating stray leading whitespace, e.g. after
  * `>  ` with two spaces), optionally followed by the first answer line. */
 const ANS_MARKER_LINE_RE = /^[ \t]*\[!ans\][ \t]*(.*)$/
 /** `[ ]` / `[x]` checkbox right after a `[!que]` marker (+ optional text). */
 const QA_CHECKBOX_RE = /^\[([ xX])\][ \t]*(.*)$/
+
+/** `<div align="left|center|right">`: the GitHub/Obsidian way to align a
+ * block, written around a non-centered equation's fence (see
+ * `mathBlockToMarkdown`). */
+const MATH_ALIGN_DIV_RE = /^\s*<div align="(left|center|right)"\s*>\s*$/i
+const MATH_DIV_CLOSE_RE = /^\s*<\/div>\s*$/i
+
+/** A math block from its LaTeX (trimmed; interior line breaks stay, since
+ * LaTeX reads them as spaces — row breaks are `\\` — and the source in the
+ * file should stay as written) and its alignment. */
+function mathBlock(latex: string, align: 'left' | 'center' | 'right' = 'center'): LooseBlock {
+  return { type: 'math', props: { latex: latex.trim(), align } }
+}
+
+/** A math block as Obsidian's display math: a `$$` fence around its source.
+ * Centered is the default and the plain form; a left/right-aligned equation
+ * has its fence wrapped in the `<div align="…">` GitHub and Obsidian read. */
+function mathBlockToMarkdown(block: LooseBlock): string {
+  const fence = `$$\n${mathSource(block).trim()}\n$$`
+  const align = mathAlign(block)
+  return align === 'center' ? fence : `<div align="${align}">\n\n${fence}\n\n</div>`
+}
+
+/** A `$$` fence opening at `lines[index]`: the LaTeX up to its closing line
+ * (a bare `$$`, or one ending with it) and the index after that line; to the
+ * end of the text when it is never closed, as Obsidian reads it. Null when
+ * the line does not open a fence. */
+function parseMathFence(lines: string[], index: number): { latex: string; next: number } | null {
+  if (!MATH_FENCE_RE.test(lines[index])) return null
+  const body: string[] = []
+  let i = index + 1
+  while (i < lines.length) {
+    const inner = lines[i]
+    const tail = MATH_TAIL_RE.exec(inner)
+    const tailCloses = tail !== null && !tail[1].includes('$$')
+    if (MATH_FENCE_RE.test(inner) || tailCloses) {
+      if (tailCloses && tail[1].trim() !== '') body.push(tail[1])
+      i += 1
+      break
+    }
+    body.push(inner)
+    i += 1
+  }
+  return { latex: body.join('\n'), next: i }
+}
+
+/** The equation inside a `<div align="…">` opener at `lines[index]`: the
+ * fence (`$$x$$` or a `$$` block), blank lines around it allowed, then the
+ * closing `</div>`. Null — the opener is plain text — when the structure
+ * does not hold. */
+function parseAlignedMath(
+  lines: string[],
+  index: number,
+  align: string
+): { block: LooseBlock; next: number } | null {
+  let i = index + 1
+  while (i < lines.length && lines[i].trim() === '') i += 1
+  const single = MATH_LINE_RE.exec(lines[i] ?? '')
+  let latex: string
+  if (single !== null) {
+    latex = single[1]
+    i += 1
+  } else {
+    const fence = parseMathFence(lines, i)
+    if (fence === null) return null
+    latex = fence.latex
+    i = fence.next
+  }
+  while (i < lines.length && lines[i].trim() === '') i += 1
+  if (i >= lines.length || !MATH_DIV_CLOSE_RE.test(lines[i])) return null
+  return { block: mathBlock(latex, align as 'left' | 'center' | 'right'), next: i + 1 }
+}
 
 function parseSegments(editor: BodyEditor, lines: string[]): LooseBlock[] {
   const blocks: LooseBlock[] = []
@@ -441,6 +532,39 @@ function parseSegments(editor: BodyEditor, lines: string[]): LooseBlock[] {
     }
     if (inFence) {
       plain.push(line)
+      index += 1
+      continue
+    }
+    // Display math: `$$x$$` on one line, or a `$$` line up to the next `$$`
+    // (a bare line, or one ending with it). To the end of the text when it
+    // is never closed, as Obsidian reads it. A `<div align="…">` around the
+    // fence sets the alignment; any other such div is plain text.
+    const mathLine = MATH_LINE_RE.exec(line)
+    if (mathLine !== null) {
+      flushPlain()
+      blocks.push(mathBlock(mathLine[1]))
+      index += 1
+      continue
+    }
+    const divAlign = MATH_ALIGN_DIV_RE.exec(line)
+    if (divAlign !== null) {
+      const aligned = parseAlignedMath(lines, index, divAlign[1].toLowerCase())
+      if (aligned !== null) {
+        flushPlain()
+        blocks.push(aligned.block)
+        index = aligned.next
+        continue
+      }
+    }
+    if (MATH_FENCE_RE.test(line)) {
+      flushPlain()
+      const fence = parseMathFence(lines, index)
+      if (fence !== null) {
+        blocks.push(mathBlock(fence.latex))
+        index = fence.next
+        continue
+      }
+      // Not reached: the line opens a fence.
       index += 1
       continue
     }
@@ -571,8 +695,10 @@ function parseQa(editor: BodyEditor, answered: boolean, lines: string[]): LooseB
  * their own body and each nested child block are separated by blank `>`
  * lines so the block boundaries survive a reload (consecutive `> ` lines
  * would otherwise merge into one paragraph). Nested callouts/Q&As become
- * `>> [!type]` quotes, Obsidian style. Every block goes through
- * `blockToMarkdown` so colored text runs survive the lossy serializer. */
+ * `>> [!type]` quotes, Obsidian style. Math blocks become `$$` fences, a
+ * left/right-aligned one inside a `<div align="…">` wrapper. Every other
+ * block goes through `blockToMarkdown` so colored text runs survive the
+ * lossy serializer. */
 export async function calloutsToMarkdown(editor: BodyEditor): Promise<string> {
   const parts: string[] = []
   for (const block of editor.document as unknown as LooseBlock[]) {
@@ -582,6 +708,8 @@ export async function calloutsToMarkdown(editor: BodyEditor): Promise<string> {
       parts.push(await calloutBlockToMarkdown(editor, block))
     } else if (block.type === 'qa') {
       parts.push(await qaBlockToMarkdown(editor, block))
+    } else if (block.type === 'math') {
+      parts.push(mathBlockToMarkdown(block))
     } else {
       parts.push(await blockToMarkdown(editor, block))
     }
@@ -641,6 +769,13 @@ async function childToMarkdown(
 ): Promise<string> {
   if (child.type === 'qa') return qaBlockToMarkdown(editor, child, quotePrefix)
   if (child.type === 'callout') return calloutBlockToMarkdown(editor, child, quotePrefix)
+  // A math block: its `$$` fence (and alignment wrapper), every line quoted;
+  // the wrapper's blank lines as bare `>`, without trailing spaces.
+  if (child.type === 'math') {
+    return mathBlockToMarkdown(child)
+      .replace(/^/gm, quotePrefix)
+      .replace(/[ \t]+$/gm, '')
+  }
   // A stray divider (outside a Q&A card) has no markdown of its own.
   if (child.type === 'qaAnswer') return quotePrefix.trimEnd()
   // trimEnd: the serializer's trailing newline would otherwise become a

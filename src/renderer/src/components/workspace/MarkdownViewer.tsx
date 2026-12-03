@@ -26,6 +26,11 @@ import { openCitation } from './markdown/CitationInline'
 import { decodeCitationHtml } from '@shared/citation'
 import { BlockSideMenu } from './markdown/SideMenuOffset'
 import { EditorFormattingToolbar } from './markdown/FormattingToolbar'
+import {
+  handleInlineMathInput,
+  inlineMathSlashMenuItem,
+  mathSlashMenuItem
+} from './markdown/MathBlock'
 import { setMarkdownHost } from './markdown/host'
 import {
   handleQaDividerKey,
@@ -489,6 +494,19 @@ function BodyEditor({
 
   const theme = document.documentElement.classList.contains('dark') ? 'dark' : 'light'
 
+  // Typing `$x$` turns into an inline equation on the closing `$` (Notion's
+  // text shortcut). A capture-phase keydown on the editor wrapper, so it runs
+  // before the editor's own handlers see the `$`.
+  useEffect(() => {
+    const el = wrapperRef.current
+    if (el === null) return
+    const onKeyDown = (e: KeyboardEvent): void => {
+      handleInlineMathInput(editor, e)
+    }
+    el.addEventListener('keydown', onKeyDown, true)
+    return () => el.removeEventListener('keydown', onKeyDown, true)
+  }, [editor])
+
   // Two default behaviors would convert an empty CALLOUT itself when the
   // caret is in its body: block-type keyboard shortcuts (⌘⇧7, ⌘⌥C, ...) and
   // markdown list input rules (typing "1. ", "- ", "[ ] "). A capture-phase
@@ -595,8 +613,8 @@ function BodyEditor({
     return () => el.removeEventListener('keydown', onKeyDown, true)
   }, [editor])
 
-  // The `/` menu: BlockNote's defaults plus the callout and Q&A blocks. They
-  // are spliced in right after the defaults' own "Advanced" items — group
+  // The `/` menu: BlockNote's defaults plus the callout, Q&A and math blocks.
+  // They are spliced in right after the defaults' own "Advanced" items — group
   // headings render per contiguous run, so appending them at the end would
   // produce a second, duplicate "Advanced" heading. Each item also gets a
   // gray syntax hint (its markdown trigger) shown on the right edge.
@@ -611,11 +629,18 @@ function BodyEditor({
     [/^quote$/, '>'],
     [/^code block$/, '```'],
     [/^divider$/, '---'],
-    [/^callout$/, '> [!note]']
+    [/^callout$/, '> [!note]'],
+    [/^math$/, '$$'],
+    [/^inline equation$/, '$…$']
   ]
   const slashItems = (() => {
     const defaults = getDefaultReactSlashMenuItems(editor)
-    const custom = [calloutSlashMenuItem(editor), qaSlashMenuItem(editor)]
+    const custom = [
+      calloutSlashMenuItem(editor),
+      qaSlashMenuItem(editor),
+      mathSlashMenuItem(editor),
+      inlineMathSlashMenuItem(editor)
+    ]
     const lastAdvanced = defaults.reduce(
       (last, item, index) => (item.group === 'Advanced' ? index : last),
       -1
