@@ -1,7 +1,8 @@
 import { promises as fsp } from 'node:fs'
 import { homedir } from 'node:os'
-import { relative, resolve, sep } from 'node:path'
+import { basename, extname, relative, resolve, sep } from 'node:path'
 import { dialog, ipcMain, shell, clipboard, ClipboardItem, BrowserWindow, Menu } from 'electron'
+import { ATTACHMENTS_DIR } from '@shared/types'
 import type { AppSettings, PdfCitationPayload, Result, VaultErrorCode } from '@shared/types'
 import { encodeCitationHtml, sanitizeCitationPayload } from '@shared/citation'
 import { isTheme, readSettings, writeSettings } from './storage/appSettings'
@@ -102,6 +103,19 @@ function asString(record: Record<string, unknown>, key: string): string {
   return value
 }
 
+/** A file name usable as a vault path segment (see `isValidRelPath`): the base
+ * name only, without control characters or a leading dot, the stem capped at
+ * 100 characters; `file` when nothing is left. The extension is kept. */
+function attachmentFileName(name: string): string {
+  // The base name, without control characters (a newline in a file name) or slashes.
+  const base = [...basename(name.replace(/\\/g, '/'))]
+    .filter((ch) => (ch.codePointAt(0) ?? 0) > 31 && ch !== '/')
+    .join('')
+  const ext = extname(base).replace(/\.+$/, '')
+  const stem = basename(base, ext).replace(/^\.+/, '').replace(/\.+$/, '').trim().slice(0, 100)
+  return `${stem === '' ? 'file' : stem}${ext}`
+}
+
 export function registerIpcHandlers(): void {
   ipcMain.handle('app:getSettings', () => wrap(readSettings))
 
@@ -145,6 +159,44 @@ export function registerIpcHandlers(): void {
         throw new VaultOpError('INVALID_INPUT', 'Path escapes the vault root.')
       await fsp.writeFile(absPath, data)
       return null
+    })
+  )
+
+  // Store a file the editor embeds in a note (an image or a video dropped in,
+  // picked or pasted) under the vault's attachments folder, so the note
+  // references it by a relative path. A file from the computer is copied from
+  // its path; pasted data is written. A clash with an existing file gets a
+  // `-2`, `-3`… suffix rather than an overwrite. Returns the relative path.
+  ipcMain.handle('vault:importFile', (_event, payload) =>
+    wrap(async () => {
+      const record = asRecord(payload)
+      const id = asString(record, 'id')
+      const absPath = typeof record.absPath === 'string' ? record.absPath : undefined
+      const data = record.data
+      if (absPath === undefined && !(data instanceof Uint8Array)) {
+        throw new VaultOpError('INVALID_INPUT', 'Missing or invalid "data" in request.')
+      }
+      const registry = await readRegistry()
+      const vault = registry.vaults.find((v) => v.id === id)
+      if (!vault) throw new VaultOpError('NOT_REGISTERED', 'Vault not found.')
+      const safe = attachmentFileName(asString(record, 'name'))
+      const root = resolve(vault.path)
+      await fsp.mkdir(resolve(root, ATTACHMENTS_DIR), { recursive: true })
+      const ext = extname(safe)
+      const stem = basename(safe, ext)
+      let relPath = `${ATTACHMENTS_DIR}/${safe}`
+      for (let n = 2; ; n += 1) {
+        const taken = await fsp
+          .access(resolve(root, relPath))
+          .then(() => true)
+          .catch(() => false)
+        if (!taken) break
+        relPath = `${ATTACHMENTS_DIR}/${stem}-${n}${ext}`
+      }
+      const target = resolve(root, relPath)
+      if (absPath !== undefined) await fsp.copyFile(absPath, target)
+      else await fsp.writeFile(target, data as Uint8Array)
+      return { relPath }
     })
   )
 

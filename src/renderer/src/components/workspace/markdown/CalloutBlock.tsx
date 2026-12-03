@@ -17,6 +17,8 @@ import { CALLOUT_COLORS, CALLOUT_ICONS, CALLOUT_TITLES } from './dataTypes/callo
 import './dataTypes/callout.css'
 import { QaAnswerBlockSpec, QaBlockSpec } from './QaBlock'
 import { InlineMathSpec, MathBlockSpec, mathAlign, mathSource } from './MathBlock'
+import { ImageBlockSpec, VideoBlockSpec } from './MediaBlock'
+import { isVideoRef, mediaBlockToMarkdown, normalizeMediaBlocks, parseMediaAlt } from './media'
 import { blockToMarkdown, parseMarkdownWithColors } from './colorMarks'
 import { CitationInlineSpec, ReferenceLabelSpec } from './CitationInline'
 import { SubscriptSpec, SuperscriptSpec } from './ScriptStyles'
@@ -346,10 +348,11 @@ const CalloutBlockSpec = createReactBlockSpec(calloutConfig, {
 
 /** The note-body editor schema: BlockNote defaults plus the callout and
  * Q&A blocks (both converted by the pre-parser below), the math block (a
- * `$$` fence; see MathBlock.tsx), the citation inline contents — a `[^n]`
- * footnote reference and the `[^n]:` label of a reference entry; see
- * CitationInline.tsx — the inline equation (`$x$`; MathBlock.tsx), and the
- * superscript/subscript text styles (`<sup>`/`<sub>` in the file; see
+ * `$$` fence; see MathBlock.tsx), our own image and video blocks in place of
+ * the defaults (`![caption](path)`; MediaBlock.tsx), the citation inline
+ * contents — a `[^n]` footnote reference and the `[^n]:` label of a reference
+ * entry; see CitationInline.tsx — the inline equation (`$x$`; MathBlock.tsx),
+ * and the superscript/subscript text styles (`<sup>`/`<sub>` in the file; see
  * ScriptStyles.ts). `qaAnswer` is the divider block between a Q&A card's
  * question lines and its answer lines. */
 export const bodySchema = BlockNoteSchema.create().extend({
@@ -357,7 +360,9 @@ export const bodySchema = BlockNoteSchema.create().extend({
     callout: CalloutBlockSpec(),
     qa: QaBlockSpec(),
     qaAnswer: QaAnswerBlockSpec(),
-    math: MathBlockSpec()
+    math: MathBlockSpec(),
+    image: ImageBlockSpec(),
+    video: VideoBlockSpec()
   },
   inlineContentSpecs: {
     citation: CitationInlineSpec,
@@ -366,6 +371,16 @@ export const bodySchema = BlockNoteSchema.create().extend({
   },
   styleSpecs: { superscript: SuperscriptSpec, subscript: SubscriptSpec }
 })
+
+// A block dropped on the lower half of a list item goes INSIDE the item, as
+// in Notion — BlockNote nests dropped blocks only where the block's
+// `dropsIntoChildren` says so, which out of the box is only toggle items and
+// toggleable headings. (The upper half of an item still drops before it.)
+for (const type of ['numberedListItem', 'bulletListItem', 'checkListItem'] as const) {
+  ;(
+    bodySchema.blockSpecs[type].implementation.meta as { dropsIntoChildren?: () => boolean }
+  ).dropsIntoChildren = () => true
+}
 
 // Derived from the schema object's resolved schemas — the same types
 // `useCreateBlockNote({ schema: bodySchema })` infers — so the editor the
@@ -417,9 +432,17 @@ export function qaSlashMenuItem(editor: BodyEditor): DefaultReactSuggestionItem 
  * `> [!type] Title` quote runs into callout blocks and `$$` fences into math
  * blocks. Callout lines are recursively parsed, so nested block types (code
  * blocks, lists, even other callouts) inside a callout survive save/load
- * round-trips. */
-export function parseCalloutsFromMarkdown(editor: BodyEditor, markdown: string): LooseBlock[] {
-  return parseSegments(editor, markdown.split('\n'))
+ * round-trips. With `vaultId`, image and video blocks get the URL the editor
+ * loads (media.ts). */
+export function parseCalloutsFromMarkdown(
+  editor: BodyEditor,
+  markdown: string,
+  vaultId?: string
+): LooseBlock[] {
+  const blocks = parseSegments(editor, markdown.split('\n'))
+  if (vaultId !== undefined)
+    normalizeMediaBlocks(blocks as unknown as Array<Record<string, unknown>>, vaultId)
+  return blocks
 }
 
 const CALLOUT_LINE_RE = /^> ?/
@@ -439,15 +462,109 @@ const QA_CHECKBOX_RE = /^\[([ xX])\][ \t]*(.*)$/
 
 /** `<div align="left|center|right">`: the GitHub/Obsidian way to align a
  * block, written around a non-centered equation's fence (see
- * `mathBlockToMarkdown`). */
-const MATH_ALIGN_DIV_RE = /^\s*<div align="(left|center|right)"\s*>\s*$/i
-const MATH_DIV_CLOSE_RE = /^\s*<\/div>\s*$/i
+ * `mathBlockToMarkdown`) or media line (see `mediaBlockToMarkdown`). */
+const ALIGN_DIV_RE = /^\s*<div align="(left|center|right)"\s*>\s*$/i
+const DIV_CLOSE_RE = /^\s*<\/div>\s*$/i
 
 /** A math block from its LaTeX (trimmed; interior line breaks stay, since
  * LaTeX reads them as spaces — row breaks are `\\` — and the source in the
  * file should stay as written) and its alignment. */
 function mathBlock(latex: string, align: 'left' | 'center' | 'right' = 'center'): LooseBlock {
   return { type: 'math', props: { latex: latex.trim(), align } }
+}
+
+/** A media block from its reference (as written in the file: relative for a
+ * vault file, a URL otherwise), caption, width and alignment. */
+function mediaBlock(
+  ref: string,
+  caption: string,
+  width: number,
+  align: 'left' | 'center' | 'right'
+): LooseBlock {
+  return { type: isVideoRef(ref) ? 'video' : 'image', props: { url: ref, caption, width, align } }
+}
+
+/** Markdown with every line quoted (nested in a callout or Q&A); the blank
+ * lines of a `<div align>` wrapper as bare `>`, without trailing spaces. */
+function quoteMarkdown(markdown: string, quotePrefix: string): string {
+  return markdown.replace(/^/gm, quotePrefix).replace(/[ \t]+$/gm, '')
+}
+
+/** Whether a block is an image or a video. */
+function isMediaBlock(block: LooseBlock): boolean {
+  return block.type === 'image' || block.type === 'video'
+}
+
+/** Whether a block is a list item (numbered, bullet, check or toggle). */
+function isListItem(block: LooseBlock): boolean {
+  return (
+    block.type === 'numberedListItem' ||
+    block.type === 'bulletListItem' ||
+    block.type === 'checkListItem' ||
+    block.type === 'toggleListItem'
+  )
+}
+
+/** A placeholder bullet's line as BlockNote writes it nested under a list
+ * item: the quote prefixes (inside a callout), the indentation, the marker,
+ * then the sentinel. */
+const MEDIA_PLACEHOLDER_RE = /^((?:> ?)*)([ \t]*)([-*+][ \t]+)⟦rd-media:(\d+)⟧[ \t]*$/
+
+/** A copy of a block with every image/video among its descendants replaced
+ * by a placeholder bullet (collected, in order, into `media`). Nested list
+ * items are the one kind of child BlockNote's serializer nests and indents
+ * correctly: plain media it writes outside the list, ending it. */
+function withMediaPlaceholders(block: LooseBlock, media: LooseBlock[]): LooseBlock {
+  if (block.children === undefined) return block
+  return {
+    ...block,
+    children: (block.children as LooseBlock[]).map((child) => {
+      if (isMediaBlock(child)) {
+        media.push(child)
+        return {
+          type: 'bulletListItem',
+          content: [{ type: 'text', text: `⟦rd-media:${media.length - 1}⟧` }]
+        }
+      }
+      return withMediaPlaceholders(child, media)
+    })
+  }
+}
+
+/** A list item holding images or videos, as markdown: serialized with the
+ * media as placeholder bullets (nested and indented by BlockNote), whose
+ * lines are then replaced by the media's markdown at that indentation — the
+ * form CommonMark and Obsidian read back as the item's children. `quotePrefix`
+ * for an item nested in a callout or Q&A.
+ *
+ * On a reload, BlockNote nests such media under numbered and bullet items;
+ * under a check item it reads the media as the item's next sibling (its
+ * parser's doing), and an alignment wrapper inside a list is not read back
+ * (the media comes back centered). The file itself keeps both. */
+async function listItemToMarkdown(
+  editor: BodyEditor,
+  block: LooseBlock,
+  quotePrefix = ''
+): Promise<string> {
+  const media: LooseBlock[] = []
+  // trim: BlockNote starts a standalone item with a blank line, which quoted
+  // would be a stray `>` line inside a callout.
+  const serialized = (await blockToMarkdown(editor, withMediaPlaceholders(block, media))).trim()
+  const markdown = quotePrefix === '' ? serialized : quoteMarkdown(serialized, quotePrefix)
+  return markdown
+    .split('\n')
+    .map((line) => {
+      const placeholder = MEDIA_PLACEHOLDER_RE.exec(line)
+      if (placeholder === null) return line
+      // The bullet's content column: the media takes the placeholder's place.
+      const indent = `${placeholder[1]}${placeholder[2]}${' '.repeat(placeholder[3].length)}`
+      const bare = placeholder[1].replace(/ $/, '')
+      return mediaBlockToMarkdown(media[Number(placeholder[4])])
+        .split('\n')
+        .map((part) => (part === '' ? bare : `${indent}${part}`))
+        .join('\n')
+    })
+    .join('\n')
 }
 
 /** A math block as Obsidian's display math: a `$$` fence around its source.
@@ -505,8 +622,34 @@ function parseAlignedMath(
     i = fence.next
   }
   while (i < lines.length && lines[i].trim() === '') i += 1
-  if (i >= lines.length || !MATH_DIV_CLOSE_RE.test(lines[i])) return null
+  if (i >= lines.length || !DIV_CLOSE_RE.test(lines[i])) return null
   return { block: mathBlock(latex, align as 'left' | 'center' | 'right'), next: i + 1 }
+}
+
+/** A media line as the serializer writes it (`mediaToMarkdown`): the image
+ * syntax alone on the line, the reference without spaces. */
+const MEDIA_LINE_RE = /^!\[([^\]]*)\]\((\S+)\)\s*$/
+
+/** The media inside a `<div align="…">` opener at `lines[index]`: its image
+ * line, blank lines around it allowed, then the closing `</div>`. Null — the
+ * opener is plain text — when the structure does not hold. */
+function parseAlignedMedia(
+  lines: string[],
+  index: number,
+  align: string
+): { block: LooseBlock; next: number } | null {
+  let i = index + 1
+  while (i < lines.length && lines[i].trim() === '') i += 1
+  const media = MEDIA_LINE_RE.exec(lines[i] ?? '')
+  if (media === null) return null
+  const { caption, width } = parseMediaAlt(media[1])
+  i += 1
+  while (i < lines.length && lines[i].trim() === '') i += 1
+  if (i >= lines.length || !DIV_CLOSE_RE.test(lines[i])) return null
+  return {
+    block: mediaBlock(media[2], caption, width, align as 'left' | 'center' | 'right'),
+    next: i + 1
+  }
 }
 
 function parseSegments(editor: BodyEditor, lines: string[]): LooseBlock[] {
@@ -538,7 +681,8 @@ function parseSegments(editor: BodyEditor, lines: string[]): LooseBlock[] {
     // Display math: `$$x$$` on one line, or a `$$` line up to the next `$$`
     // (a bare line, or one ending with it). To the end of the text when it
     // is never closed, as Obsidian reads it. A `<div align="…">` around the
-    // fence sets the alignment; any other such div is plain text.
+    // fence — or around a media line — sets the alignment; any other such
+    // div is plain text.
     const mathLine = MATH_LINE_RE.exec(line)
     if (mathLine !== null) {
       flushPlain()
@@ -546,9 +690,11 @@ function parseSegments(editor: BodyEditor, lines: string[]): LooseBlock[] {
       index += 1
       continue
     }
-    const divAlign = MATH_ALIGN_DIV_RE.exec(line)
+    const divAlign = ALIGN_DIV_RE.exec(line)
     if (divAlign !== null) {
-      const aligned = parseAlignedMath(lines, index, divAlign[1].toLowerCase())
+      const align = divAlign[1].toLowerCase()
+      const aligned =
+        parseAlignedMath(lines, index, align) ?? parseAlignedMedia(lines, index, align)
       if (aligned !== null) {
         flushPlain()
         blocks.push(aligned.block)
@@ -695,12 +841,17 @@ function parseQa(editor: BodyEditor, answered: boolean, lines: string[]): LooseB
  * their own body and each nested child block are separated by blank `>`
  * lines so the block boundaries survive a reload (consecutive `> ` lines
  * would otherwise merge into one paragraph). Nested callouts/Q&As become
- * `>> [!type]` quotes, Obsidian style. Math blocks become `$$` fences, a
- * left/right-aligned one inside a `<div align="…">` wrapper. Every other
+ * `>> [!type]` quotes, Obsidian style. Math blocks become `$$` fences and
+ * media `![caption|W](path)` lines, a left/right-aligned one inside a
+ * `<div align="…">` wrapper. A list item's media children are written
+ * indented under it (see `listItemToMarkdown`). Every other
  * block goes through `blockToMarkdown` so colored text runs survive the
  * lossy serializer. */
 export async function calloutsToMarkdown(editor: BodyEditor): Promise<string> {
   const parts: string[] = []
+  // Consecutive top-level numbered items form one list; serialized one by
+  // one, each would come out as `1.`, so the marker is renumbered by place.
+  let ordinal = 0
   for (const block of editor.document as unknown as LooseBlock[]) {
     // A stray divider (outside a Q&A card) has no markdown of its own.
     if (block.type === 'qaAnswer') continue
@@ -710,9 +861,19 @@ export async function calloutsToMarkdown(editor: BodyEditor): Promise<string> {
       parts.push(await qaBlockToMarkdown(editor, block))
     } else if (block.type === 'math') {
       parts.push(mathBlockToMarkdown(block))
+    } else if (block.type === 'image' || block.type === 'video') {
+      parts.push(mediaBlockToMarkdown(block))
+    } else if (isListItem(block)) {
+      // BlockNote would write the item's media children outside the list.
+      const markdown = await listItemToMarkdown(editor, block)
+      parts.push(
+        block.type === 'numberedListItem' ? markdown.replace(/^\d+\./, `${++ordinal}.`) : markdown
+      )
     } else {
       parts.push(await blockToMarkdown(editor, block))
     }
+    // Anything else ends the numbered run: the next list starts over at 1.
+    if (block.type !== 'numberedListItem') ordinal = 0
   }
   return parts.join('\n\n')
 }
@@ -769,13 +930,16 @@ async function childToMarkdown(
 ): Promise<string> {
   if (child.type === 'qa') return qaBlockToMarkdown(editor, child, quotePrefix)
   if (child.type === 'callout') return calloutBlockToMarkdown(editor, child, quotePrefix)
+  // An image or a video: `![caption|W](path)` (and alignment wrapper), every
+  // line quoted.
+  if (child.type === 'image' || child.type === 'video') {
+    return quoteMarkdown(mediaBlockToMarkdown(child), quotePrefix)
+  }
   // A math block: its `$$` fence (and alignment wrapper), every line quoted;
   // the wrapper's blank lines as bare `>`, without trailing spaces.
-  if (child.type === 'math') {
-    return mathBlockToMarkdown(child)
-      .replace(/^/gm, quotePrefix)
-      .replace(/[ \t]+$/gm, '')
-  }
+  if (child.type === 'math') return quoteMarkdown(mathBlockToMarkdown(child), quotePrefix)
+  // A list item: its media children nest inside it, as at the top level.
+  if (isListItem(child)) return listItemToMarkdown(editor, child, quotePrefix)
   // A stray divider (outside a Q&A card) has no markdown of its own.
   if (child.type === 'qaAnswer') return quotePrefix.trimEnd()
   // trimEnd: the serializer's trailing newline would otherwise become a

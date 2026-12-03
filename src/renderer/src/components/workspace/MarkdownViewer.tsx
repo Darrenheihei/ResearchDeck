@@ -31,6 +31,15 @@ import {
   inlineMathSlashMenuItem,
   mathSlashMenuItem
 } from './markdown/MathBlock'
+import {
+  dismissDropCursor,
+  importMediaFile,
+  isMediaDrag,
+  mediaDrops,
+  vaultMediaUrl,
+  type MediaDrop
+} from './markdown/media'
+import { mediaSlashMenuItems } from './markdown/MediaBlock'
 import { setMarkdownHost } from './markdown/host'
 import {
   handleQaDividerKey,
@@ -221,7 +230,37 @@ function BodyEditor({
   // Freeze the initial markdown at mount so parent re-renders (e.g. after a
   // property commit) never reset the editor mid-typing.
   const [initialOnce] = useState(initial)
-  const editor = useCreateBlockNote({ schema: bodySchema }, [initialOnce, relPath])
+  const { openFile, refreshTree } = useVault()
+  // A file dropped into or pasted into the editor (BlockNote routes it to the
+  // image/video block its MIME type matches) is stored under the vault's
+  // attachments folder and shown through the vault protocol (MediaBlock.tsx).
+  const editor = useCreateBlockNote(
+    {
+      schema: bodySchema,
+      uploadFile: async (file) => {
+        // BlockNote drops the error of a failed upload silently (the block it
+        // inserted just stays empty), so it is reported here.
+        try {
+          const { relPath } = await importMediaFile(vaultId, file)
+          void refreshTree()
+          return vaultMediaUrl(vaultId, relPath)
+        } catch (err) {
+          console.error('[viewer] Failed to store the dropped file in the vault:', err)
+          throw err
+        }
+      }
+    },
+    [initialOnce, relPath]
+  )
+  // Dev-only: the live editor on `window`, to inspect editor UI from the
+  // DevTools console (e.g. `__rdEditor.getExtension('sideMenu')`).
+  useEffect(() => {
+    if (!import.meta.env.DEV) return
+    Object.assign(window, { __rdEditor: editor })
+    return () => {
+      Reflect.deleteProperty(window, '__rdEditor')
+    }
+  }, [editor])
   const saveTimerRef = useRef<number | null>(null)
   const dirtyRef = useRef(false)
   /** Inline citations present after the last change, so a deleted one can be
@@ -229,7 +268,6 @@ function BodyEditor({
   const citedRef = useRef<Map<string, number>>(new Map())
   /** Re-entrancy guard: removing a reference entry fires onChange again. */
   const pruningRef = useRef(false)
-  const { openFile } = useVault()
   /** The editor's wrapper — a stable ancestor of the editor DOM, which is
    * recreated whenever the editor remounts (`useCreateBlockNote` deps, hot
    * reload), so the capture-phase handlers below attach here. */
@@ -284,7 +322,7 @@ function BodyEditor({
     if (editor === undefined) return
     try {
       if (initialOnce.trim() === '') return
-      const blocks = parseCalloutsFromMarkdown(editor, initialOnce)
+      const blocks = parseCalloutsFromMarkdown(editor, initialOnce, vaultId)
       if (blocks.length === 0) return
       pruningRef.current = true
       try {
@@ -300,7 +338,7 @@ function BodyEditor({
     } catch (err) {
       console.error('[viewer] Failed to load the note body:', err)
     }
-  }, [editor, initialOnce])
+  }, [editor, initialOnce, vaultId])
 
   // Publish the mounted editor so "Paste as citation" on this note (the
   // editor's or the file tree's context menu) can go through it — the change
@@ -507,6 +545,102 @@ function BodyEditor({
     return () => el.removeEventListener('keydown', onKeyDown, true)
   }, [editor])
 
+  // An image or video dropped into the note becomes a block where it lands —
+  // no block to create first. Handled here, in the capture phase, so the
+  // editor's own file-drop handler never sees it (that one inserts a block
+  // too, and swallows the error of a failed upload, leaving an empty block).
+  // Other file types are left to it. A drop onto an empty media block's card
+  // fills that card instead (MediaBlock.tsx).
+  useEffect(() => {
+    const el = wrapperRef.current
+    if (el === null) return
+    type BlockT = NonNullable<ReturnType<typeof editor.getBlock>>
+    type Placement = 'before' | 'after' | 'last-child'
+    const LIST_ITEM_TYPES = new Set([
+      'numberedListItem',
+      'bulletListItem',
+      'checkListItem',
+      'toggleListItem'
+    ])
+
+    /** The block under the pointer, and where the media goes relative to it:
+     * before or after it — or inside a list item, as its last child (a
+     * sibling would sit beside the item, or after the whole list for a
+     * top-level one, not in it). */
+    const insertionAt = (x: number, y: number): { block: BlockT; placement: Placement } | null => {
+      const hit = document.elementFromPoint(x, y)?.closest<HTMLElement>('.bn-block-outer[data-id]')
+      if (hit === null || hit === undefined) return null
+      const block = editor.getBlock(hit.dataset.id ?? '')
+      if (block === undefined) return null
+      if (LIST_ITEM_TYPES.has(block.type)) return { block, placement: 'last-child' }
+      const rect = hit.getBoundingClientRect()
+      return { block, placement: (rect.top + rect.bottom) / 2 > y ? 'before' : 'after' }
+    }
+
+    const insertOne = async (drop: MediaDrop, x: number, y: number): Promise<void> => {
+      const name =
+        drop.source === 'vault'
+          ? drop.relPath.slice(drop.relPath.lastIndexOf('/') + 1)
+          : drop.file.name
+      const partial =
+        drop.kind === 'image'
+          ? ({ type: 'image', props: { name } } as const)
+          : ({ type: 'video', props: { name } } as const)
+      const at = insertionAt(x, y)
+      const last = editor.document[editor.document.length - 1]
+      // An empty block under the pointer (a fresh paragraph) becomes the media
+      // block itself; otherwise one is inserted where the pointer landed —
+      // beside the block, or inside a list item — or at the end.
+      const id =
+        at !== null && Array.isArray(at.block.content) && at.block.content.length === 0
+          ? editor.updateBlock(at.block, partial).id
+          : at !== null
+            ? editor.insertBlocks([partial], at.block, at.placement)[0]?.id
+            : last === undefined
+              ? undefined
+              : editor.insertBlocks([partial], last, 'after')[0]?.id
+      if (id === undefined) return
+      try {
+        // A vault file (dragged from the file tree) is referenced where it
+        // is; an OS file is stored first.
+        const url =
+          drop.source === 'vault'
+            ? vaultMediaUrl(vaultId, drop.relPath)
+            : editor.uploadFile === undefined
+              ? undefined
+              : await editor.uploadFile(drop.file, id)
+        if (typeof url === 'string') editor.updateBlock({ id }, { props: { url } })
+      } catch (err) {
+        console.error('[viewer] Failed to embed the dropped file:', err)
+      }
+    }
+
+    const onDrop = (e: DragEvent): void => {
+      const drops = e.dataTransfer === null ? [] : mediaDrops(e.dataTransfer)
+      if (drops.length === 0) return
+      const target = e.target
+      if (target instanceof Element && target.closest('.rd-media-card') !== null) return
+      e.preventDefault()
+      e.stopPropagation()
+      if (target instanceof Element) dismissDropCursor(target)
+      for (const drop of drops) void insertOne(drop, e.clientX, e.clientY)
+    }
+    el.addEventListener('drop', onDrop, true)
+    // A drop only fires where `dragover` was allowed; the editor allows it on
+    // its own DOM, this covers the wrapper around it.
+    const onDragOver = (e: DragEvent): void => {
+      const dt = e.dataTransfer
+      if (!isMediaDrag(dt)) return
+      e.preventDefault()
+      dt.dropEffect = 'copy'
+    }
+    el.addEventListener('dragover', onDragOver, true)
+    return () => {
+      el.removeEventListener('drop', onDrop, true)
+      el.removeEventListener('dragover', onDragOver, true)
+    }
+  }, [editor, vaultId])
+
   // Two default behaviors would convert an empty CALLOUT itself when the
   // caret is in its body: block-type keyboard shortcuts (⌘⇧7, ⌘⌥C, ...) and
   // markdown list input rules (typing "1. ", "- ", "[ ] "). A capture-phase
@@ -631,15 +765,23 @@ function BodyEditor({
     [/^divider$/, '---'],
     [/^callout$/, '> [!note]'],
     [/^math$/, '$$'],
-    [/^inline equation$/, '$…$']
+    [/^inline equation$/, '$…$'],
+    [/^image$/, '![]()'],
+    [/^video$/, '![]()']
   ]
   const slashItems = (() => {
-    const defaults = getDefaultReactSlashMenuItems(editor)
+    // BlockNote's own Image/Video items pop up its upload panel right after
+    // inserting the block; ours (MediaBlock.tsx) insert the block alone — its
+    // card already offers upload and drop.
+    const defaults = getDefaultReactSlashMenuItems(editor).filter(
+      (item) => !/^(image|video)$/.test(item.title.toLowerCase())
+    )
     const custom = [
       calloutSlashMenuItem(editor),
       qaSlashMenuItem(editor),
       mathSlashMenuItem(editor),
-      inlineMathSlashMenuItem(editor)
+      inlineMathSlashMenuItem(editor),
+      ...mediaSlashMenuItems(editor)
     ]
     const lastAdvanced = defaults.reduce(
       (last, item, index) => (item.group === 'Advanced' ? index : last),

@@ -62,6 +62,11 @@ export interface VaultTree {
 /** Dedicated per-vault folder where research paper PDFs live. */
 export const RESEARCH_PAPERS_DIR = 'Research Papers'
 
+/** Per-vault folder where images and videos embedded in notes are stored —
+ * Obsidian's default attachment folder, so the notes reference them by a
+ * relative path that works there too. */
+export const ATTACHMENTS_DIR = 'attachments'
+
 /** Result of resolving a `PDF` frontmatter reference. `not-pdf` is an
  * existing file that is not a PDF (a note, an image, …): inside the vault it
  * carries `relPath`, outside it `absPath` — it can be opened or revealed, but
@@ -143,6 +148,15 @@ export interface ResearchDeckApi {
     readTree(payload: { id: string }): Promise<Result<VaultTree>>
     readFile(payload: { id: string; relPath: string }): Promise<Result<Uint8Array>>
     writeFile(payload: { id: string; relPath: string; data: Uint8Array }): Promise<Result<null>>
+    /** Stores a file under the vault's attachments folder (a name clash gets a
+     * `-2`, `-3`… suffix) and returns its vault-relative path: copied from
+     * `absPath` (a file from the computer) or written from `data` (pasted). */
+    importFile(payload: {
+      id: string
+      name: string
+      absPath?: string
+      data?: Uint8Array
+    }): Promise<Result<{ relPath: string }>>
     resolvePdfRef(payload: { id: string; ref: string }): Promise<Result<PdfRefResolution>>
     revealPath(payload: { absPath: string }): Promise<Result<null>>
   }

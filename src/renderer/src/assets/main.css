@@ -1187,6 +1187,204 @@ textarea.md-property-input {
   font-size: 0.9em;
 }
 
+/* Image and video blocks (MediaBlock.tsx): the media with an editable caption;
+   while empty, a card to pick a file or drop one. `data-align` places the
+   media (and the caption under it) on the line; centered is the default. The
+   body is as wide as the media — its set width, else its own — so the caption
+   wraps at the media's width (`fit-content` ignores the caption's own width:
+   it is `0` wide with a `100%` minimum). */
+.md-wysiwyg-body .rd-media {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  width: 100%;
+  margin: 0;
+}
+
+.md-wysiwyg-body .rd-media[data-align='left'] {
+  align-items: flex-start;
+}
+
+.md-wysiwyg-body .rd-media[data-align='right'] {
+  align-items: flex-end;
+}
+
+.md-wysiwyg-body .rd-media-body {
+  width: fit-content;
+  max-width: 100%;
+}
+
+.md-wysiwyg-body .rd-media-frame {
+  position: relative;
+  max-width: 100%;
+}
+
+.md-wysiwyg-body .rd-media-frame img,
+.md-wysiwyg-body .rd-media-frame video {
+  display: block;
+  max-width: 100%;
+  border-radius: 6px;
+}
+
+/* Resize handles at the media's edges and the toolbar (alignment, remove),
+   shown on hover — or when a toolbar button has focus, for the keyboard.
+   Hidden, they let pointer events through (a video's controls sit at its
+   bottom edge; the handles stop above them). */
+.md-wysiwyg-body .rd-media-handle {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  z-index: 1;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 10px;
+  cursor: ew-resize;
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity 0.12s;
+}
+
+.md-wysiwyg-body .rd-media-frame:has(video) .rd-media-handle {
+  bottom: 40px;
+}
+
+.md-wysiwyg-body .rd-media-handle[data-resize='left'] {
+  left: -5px;
+}
+
+.md-wysiwyg-body .rd-media-handle[data-resize='right'] {
+  right: -5px;
+}
+
+.md-wysiwyg-body .rd-media-handle::after {
+  content: '';
+  width: 4px;
+  height: 32px;
+  border-radius: 2px;
+  background: var(--accent);
+  box-shadow: 0 0 0 1.5px #ffffff;
+}
+
+.md-wysiwyg-body .rd-media-frame:hover .rd-media-handle {
+  opacity: 1;
+  pointer-events: auto;
+}
+
+.md-wysiwyg-body .rd-media-toolbar {
+  position: absolute;
+  top: 6px;
+  right: 6px;
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  padding: 2px;
+  border-radius: 6px;
+  background: rgb(0 0 0 / 55%);
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity 0.12s;
+}
+
+.md-wysiwyg-body .rd-media-frame:hover .rd-media-toolbar,
+.md-wysiwyg-body .rd-media-frame:focus-within .rd-media-toolbar {
+  opacity: 1;
+  pointer-events: auto;
+}
+
+.md-wysiwyg-body .rd-media-tool {
+  display: inline-flex;
+  padding: 4px;
+  border: none;
+  border-radius: 4px;
+  background: transparent;
+  color: #ffffff;
+  cursor: pointer;
+}
+
+.md-wysiwyg-body .rd-media-tool:hover {
+  background: rgb(255 255 255 / 20%);
+}
+
+.md-wysiwyg-body .rd-media-tool.active {
+  background: var(--accent);
+}
+
+.md-wysiwyg-body .rd-media-caption {
+  display: block;
+  width: 0;
+  min-width: 100%;
+  min-height: 1.4em;
+  margin-top: 4px;
+  padding: 0;
+  border: none;
+  outline: none;
+  resize: none;
+  overflow: hidden;
+  background: transparent;
+  color: var(--ink-soft);
+  font-family: inherit;
+  font-size: 0.9em;
+  line-height: 1.4;
+  text-align: center;
+}
+
+.md-wysiwyg-body .rd-media-card {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 6px;
+  width: 100%;
+  padding: 18px 12px;
+  border: 1px dashed var(--line);
+  border-radius: 8px;
+  background: var(--surface);
+  color: var(--ink-soft);
+}
+
+.md-wysiwyg-body .rd-media-card[data-dragging='true'] {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+}
+
+.md-wysiwyg-body .rd-media-card-icon {
+  width: 22px;
+  height: 22px;
+}
+
+.md-wysiwyg-body .rd-media-card-title {
+  color: var(--ink);
+  font-weight: 500;
+}
+
+.md-wysiwyg-body .rd-media-card-hint {
+  font-size: 0.85em;
+}
+
+.md-wysiwyg-body .rd-media-card-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.md-wysiwyg-body .rd-media-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 5px 10px;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: var(--surface);
+  color: var(--ink);
+  font-size: 12.5px;
+  font-weight: 500;
+  cursor: pointer;
+}
+
+.md-wysiwyg-body .rd-media-btn:hover {
+  background: var(--surface-raised);
+}
+
 /* No indent-guide lines anywhere in the editor: indented/nested blocks must
    not get the vertical line on their left. BlockNote draws it as a ::before
    border on every block inside a nested block group; `display: none` +
