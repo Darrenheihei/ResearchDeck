@@ -1,8 +1,5 @@
-import { FileWarning, Minus, Plus, X } from 'lucide-react'
+import { X } from 'lucide-react'
 import { useCallback, useEffect, useRef, useState } from 'react'
-import * as pdfjsLib from 'pdfjs-dist'
-import type { PDFDocumentLoadingTask, PDFDocumentProxy } from 'pdfjs-dist'
-import workerUrl from 'pdfjs-dist/build/pdf.worker.min.mjs?url'
 import {
   getDefaultReactSlashMenuItems,
   SuggestionMenuController,
@@ -17,7 +14,14 @@ import {
   calloutsToMarkdown,
   parseCalloutsFromMarkdown
 } from './markdown/CalloutBlock'
-import { citedCounts, insertCitation, parseLinkTarget, syncCitations } from './markdown/citation'
+import {
+  citedCounts,
+  insertCitation,
+  parseLinkTarget,
+  referenceLineFor,
+  syncCitations,
+  type CitationTarget
+} from './markdown/citation'
 import { openCitation } from './markdown/CitationInline'
 import { decodeCitationHtml } from '@shared/citation'
 import { BlockSideMenu } from './markdown/SideMenuOffset'
@@ -35,9 +39,9 @@ import type { FrontmatterData, FrontmatterValue } from './markdown/frontmatter'
 import { DatePicker } from './markdown/DatePicker'
 import type { PdfRefResolution } from '@shared/types'
 import { updateBody } from '../../lib/vaultClient'
+import { revealablePath } from '../../lib/ui'
 import { registerBodyEditor } from './markdown/editorRegistry'
-
-pdfjsLib.GlobalWorkerOptions.workerSrc = workerUrl
+import { PdfPreviewPopover } from './PdfPreviewPopover'
 
 interface MarkdownViewerProps {
   vaultId: string
@@ -225,6 +229,27 @@ function BodyEditor({
    * recreated whenever the editor remounts (`useCreateBlockNote` deps, hot
    * reload), so the capture-phase handlers below attach here. */
   const wrapperRef = useRef<HTMLDivElement | null>(null)
+  /** ⌘-hover preview of a citation — an inline `[^n]` marker or its
+   * reference link: the same popover as a PDF property's hover, focused on
+   * the cited page with the passage highlighted. `resolved` is set once the
+   * main process has classified the reference (vault / external / missing). */
+  const [citationPreview, setCitationPreview] = useState<{
+    rect: DOMRect
+    target: CitationTarget
+    resolved: PdfRefResolution | null
+  } | null>(null)
+  /** The citation under the pointer (whether or not ⌘ is held), so pressing
+   * ⌘ while already hovering opens the preview too. */
+  const citationHoverRef = useRef<{ el: Element; target: CitationTarget } | null>(null)
+  const citationHideRef = useRef<number | null>(null)
+  /** The target currently shown, so a repeated trigger (⌘ pressed again
+   * while hovering) doesn't tear the preview down and reload the PDF. */
+  const citationOpenRef = useRef<CitationTarget | null>(null)
+  /** The hover effect's hide controls, for the popover's own enter/leave. */
+  const citationHideApiRef = useRef<{ cancel: () => void; schedule: () => void }>({
+    cancel: () => {},
+    schedule: () => {}
+  })
 
   const saveNow = async (): Promise<void> => {
     if (!dirtyRef.current) return
@@ -343,6 +368,124 @@ function BodyEditor({
     el.addEventListener('click', onClick, true)
     return () => el.removeEventListener('click', onClick, true)
   }, [vaultId, openFile])
+
+  // ⌘-hover preview over a citation — an inline `[^n]` marker (its target
+  // read from the reference entry) or a reference link into a vault PDF.
+  // Opens while hovering with ⌘ held (either press order), then stays open
+  // while the citation or the preview itself is hovered, even after ⌘ is
+  // released — the same trigger as a PDF property's hover. Vault/external
+  // classification comes from the `resolvePdfRef` handler, not from string
+  // heuristics. Entries with nothing to preview — plain text, a web page —
+  // open no popover (a web page is opened in the browser on click).
+  useEffect(() => {
+    const el = wrapperRef.current
+    if (el === null) return
+    const cancelHide = (): void => {
+      if (citationHideRef.current !== null) {
+        window.clearTimeout(citationHideRef.current)
+        citationHideRef.current = null
+      }
+    }
+    // Hiding is delayed so the pointer can travel from the citation into
+    // the preview popover without it flickering away.
+    const scheduleHide = (): void => {
+      cancelHide()
+      citationHideRef.current = window.setTimeout(() => {
+        citationHideRef.current = null
+        citationOpenRef.current = null
+        setCitationPreview(null)
+      }, 150)
+    }
+    citationHideApiRef.current = { cancel: cancelHide, schedule: scheduleHide }
+    const citationUnder = (
+      node: EventTarget | null
+    ): { el: Element; target: CitationTarget } | null => {
+      if (!(node instanceof Element)) return null
+      const marker = node.closest<HTMLElement>('[data-inline-content-type="citation"]')
+      if (marker !== null) {
+        const id = marker.dataset.id ?? ''
+        const entry = id === '' ? null : referenceLineFor(editor, id)
+        return entry === null || entry.target === null ? null : { el: marker, target: entry.target }
+      }
+      const link = node.closest<HTMLAnchorElement>('a[href]')
+      if (link === null) return null
+      const target = parseLinkTarget(link.getAttribute('href') ?? '')
+      // Reference entries point at a page of a vault PDF; web links carry
+      // no resolvable `ref` and parse to nothing.
+      return target !== null && target.page !== undefined ? { el: link, target } : null
+    }
+    const open = (hit: { el: Element; target: CitationTarget }): void => {
+      // Each event re-reads the entry, so targets compare by value.
+      const shown = citationOpenRef.current
+      if (
+        shown !== null &&
+        shown.ref === hit.target.ref &&
+        shown.page === hit.target.page &&
+        shown.search === hit.target.search &&
+        shown.len === hit.target.len
+      ) {
+        cancelHide()
+        return
+      }
+      cancelHide()
+      citationOpenRef.current = hit.target
+      const rect = hit.el.getBoundingClientRect()
+      setCitationPreview({ rect, target: hit.target, resolved: null })
+      const settle = (resolved: PdfRefResolution): void => {
+        // The pointer may have moved to another citation meanwhile: only
+        // the preview this call belongs to gets the answer. A web page has
+        // nothing to preview — like a text-only entry, no popover at all
+        // (clicking the citation opens it in the browser).
+        const skip = resolved.kind === 'url'
+        if (skip && citationOpenRef.current === hit.target) citationOpenRef.current = null
+        setCitationPreview((shown) =>
+          shown === null || shown.target !== hit.target
+            ? shown
+            : skip
+              ? null
+              : { ...shown, resolved }
+        )
+      }
+      void window.api.vault
+        .resolvePdfRef({ id: vaultId, ref: hit.target.ref })
+        .then((res) => {
+          settle(res.ok ? res.data : { kind: 'missing' })
+        })
+        .catch(() => {
+          settle({ kind: 'missing' })
+        })
+    }
+    const onMouseOver = (e: MouseEvent): void => {
+      const hit = citationUnder(e.target)
+      if (hit === null) return
+      const prev = citationHoverRef.current
+      citationHoverRef.current = hit
+      if (e.metaKey && (prev === null || prev.el !== hit.el)) open(hit)
+    }
+    const onMouseOut = (e: MouseEvent): void => {
+      const hit = citationUnder(e.target)
+      if (hit === null) return
+      // Moving within the same citation (sup → its wrapper) keeps it open.
+      if (e.relatedTarget instanceof Node && hit.el.contains(e.relatedTarget)) return
+      citationHoverRef.current = null
+      scheduleHide()
+    }
+    const onKeyDown = (e: KeyboardEvent): void => {
+      if (e.key !== 'Meta') return
+      const hover = citationHoverRef.current
+      if (hover !== null) open(hover)
+    }
+    el.addEventListener('mouseover', onMouseOver, true)
+    el.addEventListener('mouseout', onMouseOut, true)
+    window.addEventListener('keydown', onKeyDown)
+    return () => {
+      el.removeEventListener('mouseover', onMouseOver, true)
+      el.removeEventListener('mouseout', onMouseOut, true)
+      window.removeEventListener('keydown', onKeyDown)
+      cancelHide()
+      citationOpenRef.current = null
+    }
+  }, [editor, vaultId])
 
   const theme = document.documentElement.classList.contains('dark') ? 'dark' : 'light'
 
@@ -548,6 +691,38 @@ function BodyEditor({
           }}
         />
       </BlockNoteView>
+      {citationPreview !== null && citationPreview.resolved !== null && (
+        <PdfPreviewPopover
+          vaultId={vaultId}
+          resolved={citationPreview.resolved}
+          rect={citationPreview.rect}
+          // The cited page with its passage; a plain page link previews the
+          // page without a highlight.
+          focus={
+            citationPreview.target.page === undefined && citationPreview.target.search === undefined
+              ? null
+              : {
+                  page: citationPreview.target.page ?? 1,
+                  search: citationPreview.target.search ?? '',
+                  len: citationPreview.target.len
+                }
+          }
+          onReveal={() => {
+            const resolved = citationPreview.resolved
+            const absPath = resolved === null ? null : revealablePath(resolved)
+            if (absPath === null) return
+            void window.api.vault.revealPath({ absPath }).catch((err) => {
+              console.error('[citation] Failed to reveal the file:', err)
+            })
+          }}
+          onMouseEnter={() => {
+            citationHideApiRef.current.cancel()
+          }}
+          onMouseLeave={() => {
+            citationHideApiRef.current.schedule()
+          }}
+        />
+      )}
     </div>
   )
 }
@@ -556,234 +731,8 @@ function isPdfKey(key: string): boolean {
   return key.toLowerCase() === 'pdf'
 }
 
-/** Floating Cmd-hover preview: zoomable mini viewer over all pages (pdf.js). */
-function PdfPreviewPopover({
-  vaultId,
-  resolved,
-  rect,
-  onReveal,
-  onMouseEnter,
-  onMouseLeave
-}: {
-  vaultId: string
-  resolved: PdfRefResolution
-  rect: DOMRect
-  onReveal: () => void
-  onMouseEnter: () => void
-  onMouseLeave: () => void
-}): React.JSX.Element {
-  const pagesRef = useRef<HTMLDivElement | null>(null)
-  const docRef = useRef<PDFDocumentProxy | null>(null)
-  const docTaskRef = useRef<PDFDocumentLoadingTask | null>(null)
-  const zoomRef = useRef(1)
-  const crispTimerRef = useRef<number | null>(null)
-  const [zoom, setZoom] = useState(1)
-  const width = 480
-  const height = 340
-  // Vault files preview via pdf.js; external/missing refs show a notice.
-  const relPath = resolved.kind === 'vault' ? resolved.relPath : ''
-  const left = Math.max(8, Math.min(rect.left, window.innerWidth - width - 8))
-  const top =
-    rect.bottom + height + 8 > window.innerHeight
-      ? Math.max(8, rect.top - height - 8)
-      : rect.bottom + 8
-
-  // Renders one page into its canvas (creating it if needed) at displayWidth,
-  // using the device pixel ratio for crisp output.
-  const renderPage = async (
-    doc: PDFDocumentProxy,
-    n: number,
-    container: HTMLDivElement,
-    displayWidth: number
-  ): Promise<void> => {
-    const page = await doc.getPage(n)
-    const unit = page.getViewport({ scale: 1 })
-    const viewport = page.getViewport({ scale: displayWidth / unit.width })
-    let canvas = container.querySelector<HTMLCanvasElement>(`canvas[data-page="${n}"]`)
-    if (canvas === null) {
-      canvas = document.createElement('canvas')
-      canvas.dataset.page = String(n)
-      canvas.className = 'md-pdf-preview-page'
-      container.appendChild(canvas)
-    }
-    // Remember the zoom-1 display width (the same base a full re-render
-    // uses) so instant rescaling lands exactly where the crisp render will.
-    canvas.dataset.unitWidth = String(Math.floor(width - 24))
-    const dpr = window.devicePixelRatio || 1
-    canvas.width = Math.floor(viewport.width * dpr)
-    canvas.height = Math.floor(viewport.height * dpr)
-    canvas.style.width = `${Math.floor(viewport.width)}px`
-    canvas.style.height = `${Math.floor(viewport.height)}px`
-    const ctx = canvas.getContext('2d')
-    if (ctx === null) return
-    ctx.scale(dpr, dpr)
-    await page.render({ canvas, canvasContext: ctx, viewport }).promise
-  }
-
-  // Load the document, then build all page canvases once. Zoom changes do
-  // NOT rebuild — the effects below rescale the existing canvases live and
-  // re-render them crisply after the gesture settles.
-  useEffect(() => {
-    if (resolved.kind !== 'vault') return
-    let cancelled = false
-    const build = async (): Promise<void> => {
-      const container = pagesRef.current
-      if (container === null) return
-      container.innerHTML = ''
-      docRef.current = null
-      try {
-        const res = await window.api.vault.readFile({ id: vaultId, relPath })
-        if (!res.ok) throw new Error(res.error.message)
-        const task = pdfjsLib.getDocument({ data: new Uint8Array(res.data) })
-        docTaskRef.current = task
-        const doc = await task.promise
-        if (cancelled) {
-          await task.destroy()
-          return
-        }
-        // Keep the parsed document around so live zoom re-renders don't
-        // have to re-read and re-parse the file.
-        docRef.current = doc
-        for (let n = 1; n <= doc.numPages; n++) {
-          if (cancelled) return
-          await renderPage(doc, n, container, (width - 24) * zoomRef.current)
-        }
-      } catch (err) {
-        if (!cancelled) console.error('[properties] PDF preview failed:', err)
-      }
-    }
-    void build()
-    return () => {
-      cancelled = true
-      docRef.current = null
-      const t = docTaskRef.current
-      docTaskRef.current = null
-      if (t !== null) void t.destroy()
-    }
-  }, [relPath, resolved, vaultId])
-
-  // Ctrl/⌘ + mouse wheel (trackpad pinch) zooms; a plain two-finger wheel
-  // scrolls the pages.
-  useEffect(() => {
-    const container = pagesRef.current
-    if (container === null) return
-    const onWheel = (e: WheelEvent): void => {
-      if (!e.ctrlKey && !e.metaKey) return
-      e.preventDefault()
-      // Damped, proportional zoom — trackpads fire many small events per
-      // gesture, so scale by deltaY (capped per event) like the main viewer.
-      const delta = Math.max(-40, Math.min(40, e.deltaY))
-      setZoom((z) => Math.min(4, Math.max(0.4, z * Math.exp(-delta * 0.004))))
-    }
-    container.addEventListener('wheel', onWheel, { passive: false })
-    return () => container.removeEventListener('wheel', onWheel)
-  }, [])
-
-  // Zoom changes: rescale the existing canvases instantly (the old bitmap
-  // stays visible, CSS-scaled), then re-render them crisply once the gesture
-  // settles — pages remain visible throughout the whole zoom gesture.
-  useEffect(() => {
-    if (resolved.kind !== 'vault') return
-    zoomRef.current = zoom
-    const container = pagesRef.current
-    if (container === null) return
-    for (const canvas of Array.from(
-      container.querySelectorAll<HTMLCanvasElement>('canvas[data-page]')
-    )) {
-      const unitWidth = Number(canvas.dataset.unitWidth ?? 0)
-      if (unitWidth <= 0) continue
-      canvas.style.width = `${Math.floor(unitWidth * zoom)}px`
-      // Drop the inline height from the render-time scale so the canvas
-      // keeps its bitmap aspect while rescaling.
-      canvas.style.height = 'auto'
-    }
-
-    if (crispTimerRef.current !== null) window.clearTimeout(crispTimerRef.current)
-    crispTimerRef.current = window.setTimeout(() => {
-      crispTimerRef.current = null
-      const doc = docRef.current
-      const container = pagesRef.current
-      if (doc === null || container === null) return
-      void (async () => {
-        try {
-          for (let n = 1; n <= doc.numPages; n++) {
-            await renderPage(doc, n, container, (width - 24) * zoomRef.current)
-          }
-        } catch (err) {
-          console.error('[properties] PDF preview failed:', err)
-        }
-      })()
-    }, 250)
-  }, [relPath, resolved, zoom])
-
-  return (
-    <div
-      className="md-pdf-preview"
-      style={{ left, top, width, height }}
-      onMouseEnter={onMouseEnter}
-      onMouseLeave={onMouseLeave}
-    >
-      {resolved.kind !== 'vault' ? (
-        // Files outside the vault (or missing) can't be rendered by the
-        // pdf.js reader — explain and point at the OS file manager.
-        <div className="md-pdf-preview-note">
-          <FileWarning className="md-pdf-preview-note-icon" />
-          <p>
-            {resolved.kind === 'external'
-              ? 'This PDF couldn\u2019t be previewed as it is not stored in the vault.'
-              : 'This PDF couldn\u2019t be previewed \u2014 the file could not be found.'}
-          </p>
-          {resolved.kind === 'external' && (
-            <button type="button" className="md-pdf-preview-note-link" onClick={onReveal}>
-              Click to see it in Finder / File Explorer
-            </button>
-          )}
-        </div>
-      ) : (
-        <>
-          <div className="md-pdf-preview-bar">
-            <button
-              type="button"
-              className="md-pdf-preview-btn"
-              title="Zoom out"
-              onClick={() => {
-                setZoom((z) => zoomStepOut(z))
-              }}
-            >
-              <Minus className="md-pdf-preview-btn-icon" />
-            </button>
-            <span className="md-pdf-preview-zoom">{Math.round(zoom * 100)}%</span>
-            <button
-              type="button"
-              className="md-pdf-preview-btn"
-              title="Zoom in"
-              onClick={() => {
-                setZoom((z) => zoomStepIn(z))
-              }}
-            >
-              <Plus className="md-pdf-preview-btn-icon" />
-            </button>
-          </div>
-          <div ref={pagesRef} className="md-pdf-preview-pages" />
-        </>
-      )}
-    </div>
-  )
-}
-
 function isUrlValue(value: string): boolean {
   return /^https?:\/\//i.test(value.trim())
-}
-
-const ZOOM_MIN = 0.4
-const ZOOM_MAX = 4
-
-function zoomStepIn(zoom: number): number {
-  return Math.min(ZOOM_MAX, zoom * 1.25)
-}
-
-function zoomStepOut(zoom: number): number {
-  return Math.max(ZOOM_MIN, zoom / 1.25)
 }
 
 /** Fields rendered as a 5-star rating widget instead of a text value. */
@@ -1583,8 +1532,9 @@ function PropertyRow({
             resolved={previewKind}
             rect={previewRect}
             onReveal={() => {
-              if (previewKind.kind !== 'external') return
-              void window.api.vault.revealPath({ absPath: previewKind.absPath }).catch((err) => {
+              const absPath = revealablePath(previewKind)
+              if (absPath === null) return
+              void window.api.vault.revealPath({ absPath }).catch((err) => {
                 console.error('[properties] Failed to reveal the file:', err)
               })
             }}
@@ -1670,20 +1620,35 @@ export function MarkdownViewer({ vaultId, relPath }: MarkdownViewerProps): React
     [savingKey, vaultId, relPath, reload]
   )
 
-  // Opens a `PDF` frontmatter reference: vault files open as a tab,
-  // external files are revealed in the OS file manager.
+  // Opens a `PDF` frontmatter reference: a vault file (a PDF, or any other
+  // file the reference points at) opens as a tab, a file outside the vault
+  // is revealed in the OS file manager, a URL opens in the browser.
   const openPdf = async (ref: string): Promise<void> => {
     const res = await window.api.vault.resolvePdfRef({ id: vaultId, ref })
     if (!res.ok) {
       console.error('[properties] Failed to resolve the PDF reference:', res.error.message)
       return
     }
-    if (res.data.kind === 'vault') {
-      openFile(res.data.relPath, false)
+    const data = res.data
+    if (data.kind === 'vault') {
+      openFile(data.relPath, false)
       return
     }
-    if (res.data.kind === 'external') {
-      const reveal = await window.api.vault.revealPath({ absPath: res.data.absPath })
+    if (data.kind === 'not-pdf' && data.relPath !== undefined) {
+      // A vault file that is not a PDF (a note, an image) opens as a plain
+      // tab — there is no page to scroll to.
+      openFile(data.relPath, false)
+      return
+    }
+    if (data.kind === 'url') {
+      void window.api.app.openExternal({ url: data.url }).catch((err) => {
+        console.error('[properties] Failed to open the URL:', err)
+      })
+      return
+    }
+    const absPath = revealablePath(data)
+    if (absPath !== null) {
+      const reveal = await window.api.vault.revealPath({ absPath })
       if (!reveal.ok) {
         console.error('[properties] Failed to reveal the file:', reveal.error.message)
       }

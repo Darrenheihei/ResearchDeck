@@ -62,9 +62,17 @@ export interface VaultTree {
 /** Dedicated per-vault folder where research paper PDFs live. */
 export const RESEARCH_PAPERS_DIR = 'Research Papers'
 
-/** Result of resolving a `PDF` frontmatter reference. */
+/** Result of resolving a `PDF` frontmatter reference. `not-pdf` is an
+ * existing file that is not a PDF (a note, an image, …): inside the vault it
+ * carries `relPath`, outside it `absPath` — it can be opened or revealed, but
+ * not previewed. `url` is a URI rather than a file (a web page a citation
+ * cites, `mailto:`, …) — not previewable either; opened in the browser. */
 export type PdfRefResolution =
-  { kind: 'vault'; relPath: string } | { kind: 'external'; absPath: string } | { kind: 'missing' }
+  | { kind: 'vault'; relPath: string }
+  | { kind: 'external'; absPath: string }
+  | { kind: 'missing' }
+  | { kind: 'not-pdf'; relPath?: string; absPath?: string }
+  | { kind: 'url'; url: string }
 
 export type VaultErrorCode =
   | 'NOT_FOUND'

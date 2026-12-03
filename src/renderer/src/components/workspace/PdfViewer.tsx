@@ -7,7 +7,16 @@ import workerUrl from 'pdfjs-dist/build/pdf.worker.min.mjs?url'
 import wordsUrl from '../../assets/words-en.txt?url'
 import { btnIcon } from '../../lib/ui'
 import { ChevronDownIcon, ChevronUpIcon, MinusIcon, PlusIcon, SearchIcon, XIcon } from '../icons'
-import { normalizeForSearch } from './pdfText'
+import {
+  appendStrips,
+  normalizeForSearch,
+  pageTextOf,
+  passageEnd,
+  selectionStrips,
+  splitOverlaps,
+  type Box,
+  type PageText
+} from './pdfText'
 
 pdfjsLib.GlobalWorkerOptions.workerSrc = workerUrl
 
@@ -153,18 +162,6 @@ interface SearchMatch {
   dom: Range[]
 }
 
-/** Normalized text of one page, used for search matching. */
-interface PageText {
-  page: number
-  raw: string
-  norm: string
-  map: number[]
-  rawLen: number
-  /** Text items with content — with `rawLen`, the signature the text layer
-   * must match to be painted (see `layerIsAligned`). */
-  nonEmpty: number
-}
-
 /** Whether a built text layer is consistent with the extraction (span count
  * + char length). Inconsistent layers carry duplicated or partial text, so
  * painting them would produce false highlights. Checked at paint time, so a
@@ -174,79 +171,6 @@ function layerIsAligned(layer: Element, stats: PageText): boolean {
     layer.querySelectorAll('span').length === stats.nonEmpty &&
     textNodesOf(layer).length === stats.rawLen
   )
-}
-
-/**
- * Extracts and normalizes a page's text for search matching. Matching always
- * uses getTextContent (stable, dedup-free counts). The page's span/char
- * signature travels with the text, so the painter can verify a text layer
- * against it when the layer is built (`layerIsAligned`).
- *
- * Line ends are word boundaries: a PDF's text carries no whitespace there, so
- * the last word of a line would fuse with the first word of the next ("deep"
- * + "learning"). pdf.js flags the last item of a line (`hasEOL`) and marks
- * the same place in the text layer with a `<br>` (`isLineBreak`), so a
- * separator is added here exactly where the layer gets one — offsets stay in
- * sync. The layer appends a span per non-empty item and a `<br>` per hasEOL
- * item, and a `<br>` only separates text when it directly follows a span
- * (`textNodesOf` counts it there), which is what the loop below mirrors.
- */
-async function extractPageText(pdfPage: PDFPageProxy, page: number): Promise<PageText> {
-  const content = await pdfPage.getTextContent()
-  let raw = ''
-  let nonEmpty = 0
-  let lastIsSpan = false
-  for (const item of content.items) {
-    if (!('str' in item)) continue
-    if (item.str !== '') {
-      raw += item.str
-      nonEmpty++
-      lastIsSpan = true
-    }
-    if (item.hasEOL) {
-      if (lastIsSpan) raw += ' '
-      lastIsSpan = false
-    }
-  }
-  const { norm, map } = normalizeForSearch(raw)
-  return { page, raw, norm, map, rawLen: raw.length, nonEmpty }
-}
-
-/**
- * A page's extracted text, cached per document: the citation's page scan and
- * its whole-document fallback — and every keystroke in the search bar — reuse
- * the extraction instead of running getTextContent again.
- */
-async function pageTextOf(
-  cache: WeakMap<PDFDocumentProxy, Map<number, PageText>>,
-  doc: PDFDocumentProxy,
-  page: number
-): Promise<PageText> {
-  let pages = cache.get(doc)
-  if (!pages) {
-    pages = new Map()
-    cache.set(doc, pages)
-  }
-  const hit = pages.get(page)
-  if (hit) return hit
-  const text = await extractPageText(await doc.getPage(page), page)
-  pages.set(page, text)
-  return text
-}
-
-/**
- * Raw end offset of a passage that starts at normalized index `at` and runs
- * `count` normalized characters: the character after its last one, extended
- * to the end of that word so the highlight never stops mid-word (bounded —
- * raw text may fuse words without spaces), and clamped to the page: a passage
- * that runs past the page ends at its bottom.
- */
-function passageEnd(text: PageText, at: number, count: number): number {
-  const last = Math.min(at + count, text.norm.length) - 1
-  let end = last >= at ? text.map[last] + 1 : text.rawLen
-  const limit = Math.min(text.rawLen, end + 24)
-  while (end < limit && !/\s/.test(text.raw[end])) end++
-  return end
 }
 
 /** Locates a selection boundary inside a text-layer span, as a character
@@ -457,93 +381,6 @@ function buildSelectionText(sel: Selection, scroller: HTMLDivElement): string | 
   return out.trim() || null
 }
 
-interface Box {
-  left: number
-  top: number
-  right: number
-  bottom: number
-}
-
-/**
- * Rects → highlight strips that never overlap.
- *
- * The rects cover each text run's font content box (ascent + descent of the
- * fallback font), which is taller than a PDF's line pitch, so neighbouring
- * lines overlap and a translucent highlight doubles into darker bands. Rects
- * are grouped into visual lines (a vertical overlap of at least half the
- * shorter rect, or a centre inside the line); each line's runs are merged
- * horizontally when separated by at most `spaceSlack` times the line height —
- * the default, 0.3, is a space, so the words of a highlighted passage fuse
- * into one continuous strip while a column gutter stays a gap — and
- * consecutive lines whose boxes overlap are split at the midpoint, so the
- * strips abut exactly: no gap, no double-painted overlap.
- */
-function selectionStrips(rects: Box[], spaceSlack = 0.3): Box[] {
-  const sorted = [...rects].sort((a, b) => a.top - b.top || a.left - b.left)
-  const lines: Array<{ top: number; bottom: number; runs: Box[] }> = []
-  for (const rect of sorted) {
-    const line = lines[lines.length - 1]
-    if (line) {
-      const overlap = Math.min(line.bottom, rect.bottom) - Math.max(line.top, rect.top)
-      const shorter = Math.min(line.bottom - line.top, rect.bottom - rect.top)
-      const centre = (rect.top + rect.bottom) / 2
-      if (overlap >= 0.5 * shorter || (centre >= line.top && centre <= line.bottom)) {
-        line.runs.push(rect)
-        line.top = Math.min(line.top, rect.top)
-        line.bottom = Math.max(line.bottom, rect.bottom)
-        continue
-      }
-    }
-    lines.push({ top: rect.top, bottom: rect.bottom, runs: [rect] })
-  }
-  // Split overlapping neighbours at their midpoint. Uses the previous line's
-  // already-adjusted bottom, so a run of tight lines shares the overlap evenly
-  // and every strip ends up one line pitch tall.
-  for (let i = 1; i < lines.length; i += 1) {
-    const prev = lines[i - 1]
-    const line = lines[i]
-    if (line.top < prev.bottom) {
-      const mid = (prev.bottom + line.top) / 2
-      prev.bottom = mid
-      line.top = mid
-    }
-  }
-  const strips: Box[] = []
-  for (const line of lines) {
-    if (line.bottom - line.top < 0.5) continue
-    const slack = Math.max(spaceSlack > 0 ? 1 : 0, spaceSlack * (line.bottom - line.top))
-    const runs = [...line.runs].sort((a, b) => a.left - b.left)
-    const merged: Box[] = []
-    for (const run of runs) {
-      const last = merged[merged.length - 1]
-      if (last && run.left <= last.right + slack) last.right = Math.max(last.right, run.right)
-      else merged.push({ left: run.left, right: run.right, top: line.top, bottom: line.bottom })
-    }
-    strips.push(...merged)
-  }
-  return strips
-}
-
-/**
- * Split strips that overlap both horizontally and vertically at their
- * midpoint — the same rule `selectionStrips` applies within one set, here
- * across sets (e.g. two search matches on adjacent lines). In place.
- */
-function splitOverlaps<T extends Box>(strips: T[]): void {
-  const sorted = [...strips].sort((a, b) => a.top - b.top)
-  for (let i = 1; i < sorted.length; i += 1) {
-    const cur = sorted[i]
-    for (let j = 0; j < i; j += 1) {
-      const prev = sorted[j]
-      const across = Math.min(prev.right, cur.right) - Math.max(prev.left, cur.left)
-      if (across <= 0 || cur.top >= prev.bottom) continue
-      const mid = (prev.bottom + cur.top) / 2
-      prev.bottom = mid
-      cur.top = mid
-    }
-  }
-}
-
 /** Highlight boxes for `range`'s client rects, relative to `origin`. */
 function coveredBoxes(range: Range, origin: DOMRect): Box[] {
   const boxes: Box[] = []
@@ -557,19 +394,6 @@ function coveredBoxes(range: Range, origin: DOMRect): Box[] {
     })
   }
   return boxes
-}
-
-/** Paints strips as positioned overlay divs on a page wrapper. */
-function appendStrips(wrapper: HTMLElement, strips: Box[], className: string): void {
-  for (const strip of strips) {
-    const div = document.createElement('div')
-    div.className = className
-    div.style.left = `${strip.left}px`
-    div.style.top = `${strip.top}px`
-    div.style.width = `${strip.right - strip.left}px`
-    div.style.height = `${strip.bottom - strip.top}px`
-    wrapper.append(div)
-  }
 }
 
 interface LinkInfo {

@@ -971,6 +971,25 @@ textarea.md-property-input {
   font-variant-numeric: tabular-nums;
 }
 
+/* A reference entry flashed briefly after clicking its inline marker jumped
+   to it (a plain-text entry has nothing to open). `focusReferenceEntry` puts
+   the class on the block's outer wrapper and removes it once this has played.
+   On `.bn-block`, since BlockNote's own block animations are disabled with
+   `animation: none !important` on the outer wrapper and the content. */
+.md-wysiwyg-body .bn-block-outer.rd-ref-flash > .bn-block {
+  animation: rd-ref-flash 1.4s ease-out;
+  border-radius: 4px;
+}
+
+@keyframes rd-ref-flash {
+  from {
+    background: var(--accent-soft);
+  }
+  to {
+    background: transparent;
+  }
+}
+
 /* No indent-guide lines anywhere in the editor: indented/nested blocks must
    not get the vertical line on their left. BlockNote draws it as a ::before
    border on every block inside a nested block group; `display: none` +
@@ -1106,10 +1125,32 @@ textarea.md-property-input {
   background-color: var(--accent-soft);
 }
 
-.md-pdf-preview-page {
-  display: block;
+/* Each preview page: its canvas with the citation highlight layered over it. */
+.md-pdf-preview-page-wrap {
+  position: relative;
+  width: fit-content;
   margin: 0 auto 8px;
   box-shadow: 0 1px 4px rgb(0 0 0 / 15%);
+}
+
+.md-pdf-preview-page {
+  display: block;
+}
+
+/* Highlight overlay for the cited passage (⌘-hover preview). Anchored
+ * at the canvas's top-left so it scales with the page during a live zoom;
+ * strips are positioned in CSS px over the rendered page. */
+.md-pdf-preview-hl {
+  position: absolute;
+  inset: 0;
+  transform-origin: 0 0;
+  pointer-events: none;
+}
+
+.md-pdf-preview-hl > div {
+  position: absolute;
+  border-radius: 1px;
+  background: rgba(250, 204, 21, 0.4);
 }
 
 .md-property-link {

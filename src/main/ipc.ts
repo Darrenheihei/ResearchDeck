@@ -148,11 +148,15 @@ export function registerIpcHandlers(): void {
     })
   )
 
-  // Resolve a `PDF` frontmatter reference. A file that exists inside the
+  // Resolve a `PDF` frontmatter reference. A PDF that exists inside the
   // vault folder maps to { kind: 'vault' } — regardless of whether the
   // stored reference was written as a vault-relative or an absolute/~ path.
   // An existing path outside the vault maps to { kind: 'external' };
-  // otherwise { kind: 'missing' }.
+  // otherwise { kind: 'missing' }. An existing file that is not a PDF maps
+  // to { kind: 'not-pdf' } (with `relPath` inside the vault, `absPath`
+  // outside) — it can be opened or revealed, but not previewed. A URI (a web
+  // page, `mailto:`, …) maps to { kind: 'url' } without touching the file
+  // system — it is never resolved against the vault folder.
   ipcMain.handle('vault:resolvePdfRef', (_event, payload) =>
     wrap(async () => {
       const record = asRecord(payload)
@@ -161,6 +165,11 @@ export function registerIpcHandlers(): void {
       const registry = await readRegistry()
       const vault = registry.vaults.find((v) => v.id === id)
       if (!vault) throw new VaultOpError('NOT_REGISTERED', 'Vault not found.')
+      // A single letter before the colon is a Windows drive, not a scheme; a
+      // protocol-relative `//host/…` link is a web page.
+      if (/^(?![a-zA-Z]:)[a-zA-Z][a-zA-Z0-9+.-]*:/.test(ref) || ref.startsWith('//')) {
+        return { kind: 'url', url: ref.startsWith('//') ? `https:${ref}` : ref }
+      }
       const root = resolve(vault.path)
       const looksAbsolute = /^([a-zA-Z]:[\\/]|~|\/)/.test(ref)
       let candidate: string
@@ -179,12 +188,15 @@ export function registerIpcHandlers(): void {
       }
       // Explicit containment check: does the existing file live inside the
       // vault folder? (Not merely whether the path string looked absolute.)
+      const isPdf = candidate.toLowerCase().endsWith('.pdf')
       if (isFile && candidate.startsWith(root + sep)) {
         const relPath = relative(root, candidate).split(sep).join('/')
-        return { kind: 'vault', relPath }
+        return isPdf ? { kind: 'vault', relPath } : { kind: 'not-pdf', relPath }
       }
       if (!isFile) return { kind: 'missing' }
-      return { kind: 'external', absPath: candidate }
+      return isPdf
+        ? { kind: 'external', absPath: candidate }
+        : { kind: 'not-pdf', absPath: candidate }
     })
   )
 

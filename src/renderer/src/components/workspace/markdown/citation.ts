@@ -317,6 +317,15 @@ export interface ReadOnlyEditor {
   document: unknown
 }
 
+/** The slice of an editor that moving the caret needs: BlockNote's
+ * `setTextCursorPosition`/`focus` and its ProseMirror view. The editor the
+ * inline content specs receive satisfies it. */
+export interface CaretEditor extends ReadOnlyEditor {
+  setTextCursorPosition(targetBlock: string, placement?: 'start' | 'end'): void
+  focus(): void
+  readonly prosemirrorView: { dom: HTMLElement }
+}
+
 /** Every block of the document, children included, top-down. */
 function allBlocks(editor: ReadOnlyEditor): LooseBlock[] {
   const out: LooseBlock[] = []
@@ -396,11 +405,12 @@ export function maxCitationNumber(editor: ReadOnlyEditor): number {
 
 /** The definition line of citation `id`, or null when the note has none. The
  * target comes from a link on the line (current entries), else from a
- * `[[…]]` wiki link (older entries). */
+ * `[[…]]` wiki link (older entries). `blockId` is the entry's block, for
+ * jumping to it. */
 export function referenceLineFor(
   editor: ReadOnlyEditor,
   id: string
-): { target: CitationTarget | null; line: string } | null {
+): { target: CitationTarget | null; line: string; blockId: string | null } | null {
   const wanted = `[^${id}]:`
   for (const block of allBlocks(editor)) {
     const text = blockText(block).trim()
@@ -408,9 +418,44 @@ export function referenceLineFor(
     const hrefs = inlineItems(block)
       .filter((item) => item.type === 'link' && typeof item.href === 'string')
       .map((item) => item.href as string)
-    return parseReferenceEntry(text, hrefs)
+    const entry = parseReferenceEntry(text, hrefs)
+    // The line starts with `[^n]:`, so this always parses.
+    if (entry === null) continue
+    return { ...entry, blockId: typeof block.id === 'string' ? block.id : null }
   }
   return null
+}
+
+const FLASH_CLASS = 'rd-ref-flash'
+const FLASH_MS = 1600
+
+/** Highlight an entry block for a moment after a jump to it (the animation
+ * is `rd-ref-flash` in main.css). The class goes away once the animation has
+ * played, so jumping again flashes again. */
+function flashReferenceEntry(el: HTMLElement): void {
+  el.classList.remove(FLASH_CLASS)
+  // A style flush in between, or re-adding the class would not restart it.
+  void el.offsetWidth
+  el.classList.add(FLASH_CLASS)
+  window.setTimeout(() => el.classList.remove(FLASH_CLASS), FLASH_MS)
+}
+
+/** Jump to the definition line of citation `id` — for an entry with nothing
+ * to open (plain text): scroll it into view, flash it, and put the caret at
+ * its end. Returns false when the note has no entry for `id`. */
+export function focusReferenceEntry(editor: CaretEditor, id: string): boolean {
+  const entry = referenceLineFor(editor, id)
+  if (entry === null || entry.blockId === null) return false
+  editor.setTextCursorPosition(entry.blockId, 'end')
+  editor.focus()
+  const el = editor.prosemirrorView.dom.querySelector<HTMLElement>(
+    `.bn-block-outer[data-id="${entry.blockId}"]`
+  )
+  if (el !== null) {
+    el.scrollIntoView({ block: 'center' })
+    flashReferenceEntry(el)
+  }
+  return true
 }
 
 /** How often each citation number is cited inline (definition lines don't count). */
