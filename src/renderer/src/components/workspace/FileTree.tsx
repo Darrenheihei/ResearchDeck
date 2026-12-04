@@ -1,14 +1,16 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { RESEARCH_PAPERS_DIR, type VaultNode, type VaultTree } from '@shared/types'
-import { isPdfFile, isMarkdownFile } from '../../lib/ui'
+import { fileExtLabel, isImageFile, isMarkdownFile, isPdfFile, isVideoFile } from '../../lib/ui'
 import {
   BookTextIcon,
   ChevronRightIcon,
   FileIcon,
   FolderIcon,
+  ImageIcon,
   LibraryBigIcon,
   MarkdownIcon,
-  PdfIcon
+  PdfIcon,
+  VideoIcon
 } from '../icons'
 
 interface FileTreeProps {
@@ -57,6 +59,8 @@ function NodeRow({
   const isActive = !isDir && node.path === activeRelPath
   const isPdf = !isDir && isPdfFile(node.path)
   const isMd = !isDir && isMarkdownFile(node.path)
+  const isImage = !isDir && isImageFile(node.path)
+  const isVideo = !isDir && isVideoFile(node.path)
   // Research-paper folders live only inside the Research Papers root.
   const isResearchFolder = isDir && researchPaths.has(node.path)
   const isResearchRoot = isDir && depth === 0 && node.name === RESEARCH_PAPERS_DIR
@@ -172,6 +176,13 @@ function NodeRow({
         <PdfIcon className="h-4 w-4 shrink-0 text-danger" />
       ) : isMd ? (
         <MarkdownIcon className="h-4 w-4 shrink-0 text-accent" />
+      ) : isImage ? (
+        <ImageIcon className="h-4 w-4 shrink-0 text-ok" label={fileExtLabel(node.path)} />
+      ) : isVideo ? (
+        <VideoIcon
+          className="h-4 w-4 shrink-0 text-amber-600 dark:text-amber-400"
+          label={fileExtLabel(node.path)}
+        />
       ) : (
         <FileIcon className="h-4 w-4 shrink-0 text-ink-soft" />
       )}

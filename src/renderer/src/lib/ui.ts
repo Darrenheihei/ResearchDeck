@@ -44,6 +44,28 @@ export function isMarkdownFile(relPath: string): boolean {
   return relPath.toLowerCase().endsWith('.md')
 }
 
+const IMAGE_EXT_RE = /\.(png|jpe?g|gif|webp|svg|bmp|avif|heic|tiff?)$/i
+const VIDEO_EXT_RE = /\.(mp4|m4v|webm|mov|mkv|ogv)$/i
+
+/** True if the path points at an image file, by extension. */
+export function isImageFile(relPath: string): boolean {
+  return IMAGE_EXT_RE.test(relPath)
+}
+
+/** True if the path points at a video file, by extension. */
+export function isVideoFile(relPath: string): boolean {
+  return VIDEO_EXT_RE.test(relPath)
+}
+
+/** A file's extension in capitals without the dot — the label its file icon
+ * carries ("PNG", "MOV"); empty when there is none. */
+export function fileExtLabel(relPath: string): string {
+  const name = relPath.split(/[?#]/)[0]
+  const idx = name.lastIndexOf('.')
+  const ext = idx === -1 ? '' : name.slice(idx + 1)
+  return /^[a-z0-9]+$/i.test(ext) ? ext.toUpperCase() : ''
+}
+
 /** The absolute path to reveal in the OS file manager for a resolved
  * reference that can't be previewed in-app (a file outside the vault,
  * whether or not it is a PDF); null when there is nothing to reveal. */
