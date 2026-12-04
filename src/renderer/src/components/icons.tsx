@@ -7,6 +7,7 @@ export {
   File as FileIcon,
   FileSignature as FileSignatureIcon,
   Folder as FolderIcon,
+  FolderClosed as FolderClosedIcon,
   FolderOpen as FolderOpenIcon,
   LibraryBig as LibraryBigIcon,
   Minus as MinusIcon,

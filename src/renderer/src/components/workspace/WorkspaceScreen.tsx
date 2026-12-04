@@ -231,7 +231,9 @@ export function WorkspaceScreen({ onManage }: WorkspaceScreenProps): React.JSX.E
               collapses away together with the tree. Rendered ONLY while
               collapsed: its drag-region swallows mouse input along the left
               edge even when invisible, which would kill clicks/hovers on the
-              tree rows' chevron and icons. */}
+              tree rows' chevron and icons. Being a drag region, every control
+              in here must opt back in with `no-drag` or its clicks are
+              swallowed (they would drag the window instead). */}
           {sidebarCollapsed && (
             <div className="drag-region absolute left-0 top-0 flex h-full w-11 flex-col items-center pt-2">
               <button
@@ -254,7 +256,7 @@ export function WorkspaceScreen({ onManage }: WorkspaceScreenProps): React.JSX.E
                 />
                 <button
                   type="button"
-                  className="flex h-9 w-9 items-center justify-center rounded-lg text-ink-soft transition-colors hover:bg-accent-soft hover:text-accent"
+                  className="no-drag flex h-9 w-9 items-center justify-center rounded-lg text-ink-soft transition-colors hover:bg-accent-soft hover:text-accent"
                   onClick={toggleTheme}
                   title={theme === 'dark' ? 'Switch to light mode' : 'Switch to dark mode'}
                 >
