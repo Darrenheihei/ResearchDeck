@@ -157,6 +157,30 @@ export function mediaDrops(dataTransfer: DataTransfer): MediaDrop[] {
   return out
 }
 
+/** What a drag or paste carries that cannot be embedded — OS files that are
+ * neither images nor videos, or a vault path that is not one — by name. Such
+ * files must be turned away before BlockNote sees them: its generic file block
+ * accepts anything and would quietly upload the file into the vault. */
+export function unsupportedDropNames(dataTransfer: DataTransfer): string[] {
+  const out: string[] = []
+  for (const file of Array.from(dataTransfer.files)) {
+    if (mediaKindFor(file) === null) out.push(file.name)
+  }
+  if (dataTransfer.files.length === 0 && dataTransfer.types.includes(VAULT_PATH_TYPE)) {
+    const relPath = dataTransfer.getData(VAULT_PATH_TYPE)
+    if (relPath !== '' && mediaKindFor({ type: '', name: relPath }) === null) {
+      out.push(relPath.slice(relPath.lastIndexOf('/') + 1))
+    }
+  }
+  return out
+}
+
+/** The notification for files that were turned away. */
+export function unsupportedDropMessage(names: string[]): string {
+  const what = names.length === 1 ? `"${names[0]}"` : `${names.length} files`
+  return `Can’t embed ${what} — only images and videos can be embedded in a note.`
+}
+
 /** The vault path behind a file's media reference: Markdown's destination is
  * percent-encoded as Obsidian writes it (`attachments/my%20pic.png`, what
  * `mediaToMarkdown` produces); a malformed escape is kept as written. */

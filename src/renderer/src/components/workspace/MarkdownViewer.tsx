@@ -37,6 +37,8 @@ import {
   importMediaFile,
   isMediaDrag,
   mediaDrops,
+  unsupportedDropMessage,
+  unsupportedDropNames,
   vaultMediaUrl,
   type MediaDrop
 } from './markdown/media'
@@ -49,6 +51,7 @@ import {
 } from './markdown/QaBlock'
 import type { QaEditorLike } from './markdown/QaBlock'
 import { useVault } from '../../state/VaultContext'
+import { useToast } from '../../state/ToastContext'
 import { parseFrontmatter } from './markdown/frontmatter'
 import type { FrontmatterData, FrontmatterValue } from './markdown/frontmatter'
 import { DatePicker } from './markdown/DatePicker'
@@ -235,6 +238,7 @@ function BodyEditor({
   // property commit) never reset the editor mid-typing.
   const [initialOnce] = useState(initial)
   const { openFile, refreshTree } = useVault()
+  const toast = useToast()
   // A file dropped into or pasted into the editor (BlockNote routes it to the
   // image/video block its MIME type matches) is stored under the vault's
   // attachments folder and shown through the vault protocol (MediaBlock.tsx).
@@ -250,11 +254,15 @@ function BodyEditor({
           return vaultMediaUrl(vaultId, relPath)
         } catch (err) {
           console.error('[viewer] Failed to store the dropped file in the vault:', err)
+          toast.push(
+            'error',
+            `Could not embed "${file.name}": ${err instanceof Error ? err.message : String(err)}`
+          )
           throw err
         }
       }
     },
-    [initialOnce, relPath]
+    [initialOnce, relPath, toast]
   )
   // Dev-only: the live editor on `window`, to inspect editor UI from the
   // DevTools console (e.g. `__rdEditor.getExtension('sideMenu')`).
@@ -382,6 +390,16 @@ function BodyEditor({
     const el = wrapperRef.current
     if (!el) return
     const onPaste = (e: ClipboardEvent): void => {
+      // A pasted file that is not media is turned away here, before the
+      // editor's own paste handling: BlockNote's generic file block accepts
+      // anything and would quietly upload it into the vault.
+      const unsupported = e.clipboardData === null ? [] : unsupportedDropNames(e.clipboardData)
+      if (unsupported.length > 0) {
+        e.preventDefault()
+        e.stopPropagation()
+        toast.push('error', unsupportedDropMessage(unsupported))
+        return
+      }
       const payload = decodeCitationHtml(e.clipboardData?.getData('text/html') ?? '')
       if (payload === null) return
       e.preventDefault()
@@ -390,7 +408,7 @@ function BodyEditor({
     }
     el.addEventListener('paste', onPaste, true)
     return () => el.removeEventListener('paste', onPaste, true)
-  }, [editor])
+  }, [editor, toast])
 
   // Links to vault files — the reference entries (`[smith2023, p.4](papers/x.pdf#page=4)`)
   // — must not navigate the window: open the file instead, at the page when
@@ -553,7 +571,9 @@ function BodyEditor({
   // no block to create first. Handled here, in the capture phase, so the
   // editor's own file-drop handler never sees it (that one inserts a block
   // too, and swallows the error of a failed upload, leaving an empty block).
-  // Other file types are left to it. A drop onto an empty media block's card
+  // Any other file type is turned away with a notification, here and ahead
+  // of the editor: its generic file block accepts anything, and would quietly
+  // upload the file into the vault. A drop onto an empty media block's card
   // fills that card instead (MediaBlock.tsx).
   useEffect(() => {
     const el = wrapperRef.current
@@ -616,17 +636,26 @@ function BodyEditor({
         if (typeof url === 'string') editor.updateBlock({ id }, { props: { url } })
       } catch (err) {
         console.error('[viewer] Failed to embed the dropped file:', err)
+        toast.push(
+          'error',
+          `Could not embed "${name}": ${err instanceof Error ? err.message : String(err)}`
+        )
       }
     }
 
     const onDrop = (e: DragEvent): void => {
-      const drops = e.dataTransfer === null ? [] : mediaDrops(e.dataTransfer)
-      if (drops.length === 0) return
       const target = e.target
-      if (target instanceof Element && target.closest('.rd-media-card') !== null) return
+      const onMediaCard = target instanceof Element && target.closest('.rd-media-card') !== null
+      const unsupported = e.dataTransfer === null ? [] : unsupportedDropNames(e.dataTransfer)
+      const drops = e.dataTransfer === null ? [] : mediaDrops(e.dataTransfer)
+      if (unsupported.length === 0 && drops.length === 0) return
+      // Media onto a card is the card's own business (MediaBlock.tsx).
+      if (onMediaCard && unsupported.length === 0) return
       e.preventDefault()
       e.stopPropagation()
       if (target instanceof Element) dismissDropCursor(target)
+      if (unsupported.length > 0) toast.push('error', unsupportedDropMessage(unsupported))
+      if (onMediaCard) return
       for (const drop of drops) void insertOne(drop, e.clientX, e.clientY)
     }
     el.addEventListener('drop', onDrop, true)
@@ -643,7 +672,7 @@ function BodyEditor({
       el.removeEventListener('drop', onDrop, true)
       el.removeEventListener('dragover', onDragOver, true)
     }
-  }, [editor, vaultId])
+  }, [editor, vaultId, toast])
 
   // Two default behaviors would convert an empty CALLOUT itself when the
   // caret is in its body: block-type keyboard shortcuts (⌘⇧7, ⌘⌥C, ...) and
