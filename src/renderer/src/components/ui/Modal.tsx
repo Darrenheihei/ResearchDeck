@@ -25,7 +25,7 @@ export function Modal({
 
   return (
     <div
-      className="fixed inset-0 z-50 flex items-center justify-center bg-black/40 p-6"
+      className="no-drag fixed inset-0 z-50 flex items-center justify-center bg-black/40 p-6"
       onMouseDown={onClose}
     >
       <div

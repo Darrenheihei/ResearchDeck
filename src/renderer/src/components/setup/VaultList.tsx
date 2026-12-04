@@ -1,6 +1,7 @@
 import { useState } from 'react'
 import type { VaultSummary } from '@shared/types'
 import { useVault } from '../../state/VaultContext'
+import { useToast } from '../../state/ToastContext'
 import { btnGhost, btnIcon, btnPrimary, shortenPath } from '../../lib/ui'
 import { vaultClient } from '../../lib/vaultClient'
 import { FolderOpenIcon, LinkIcon, PencilIcon, TrashIcon } from '../icons'
@@ -12,7 +13,8 @@ interface VaultListProps {
 }
 
 export function VaultList({ onOpened, onRename, onRemove }: VaultListProps): React.JSX.Element {
-  const { vaults, active, setBanner, openVault, relinkVault } = useVault()
+  const { vaults, active, openVault, relinkVault } = useVault()
+  const toast = useToast()
   const [busyId, setBusyId] = useState<string | null>(null)
 
   const handleOpen = async (id: string): Promise<void> => {
@@ -24,12 +26,11 @@ export function VaultList({ onOpened, onRename, onRemove }: VaultListProps): Rea
 
   const handleRelink = async (vault: VaultSummary): Promise<void> => {
     setBusyId(vault.id)
-    setBanner(null)
     try {
       const path = await vaultClient.pickDirectory()
       if (path) await relinkVault(vault.id, path)
     } catch (err) {
-      setBanner({ kind: 'error', text: err instanceof Error ? err.message : String(err) })
+      toast.push('error', err instanceof Error ? err.message : String(err))
     } finally {
       setBusyId(null)
     }
@@ -39,7 +40,7 @@ export function VaultList({ onOpened, onRename, onRemove }: VaultListProps): Rea
     try {
       await vaultClient.reveal(vault.id)
     } catch (err) {
-      setBanner({ kind: 'error', text: err instanceof Error ? err.message : String(err) })
+      toast.push('error', err instanceof Error ? err.message : String(err))
     }
   }
 

@@ -7,6 +7,7 @@ import workerUrl from 'pdfjs-dist/build/pdf.worker.min.mjs?url'
 import wordsUrl from '../../assets/words-en.txt?url'
 import { btnIcon } from '../../lib/ui'
 import { ChevronDownIcon, ChevronUpIcon, MinusIcon, PlusIcon, SearchIcon, XIcon } from '../icons'
+import { useScrollMemory } from './useScrollMemory'
 import {
   appendStrips,
   normalizeForSearch,
@@ -23,6 +24,9 @@ pdfjsLib.GlobalWorkerOptions.workerSrc = workerUrl
 interface PdfViewerProps {
   vaultId: string
   relPath: string
+  /** The tab showing this document, for remembering its reading position
+   * across tab switches (see `useScrollMemory`); absent in a preview popover. */
+  tabId?: string
   /** Page to scroll to when set — a citation targeting this tab, or a restored
    * session (see `openFile`). */
   page?: number
@@ -433,6 +437,7 @@ function selectedPage(sel: Selection, scroller: HTMLElement): number | null {
 export function PdfViewer({
   vaultId,
   relPath,
+  tabId,
   page,
   search,
   len
@@ -443,6 +448,7 @@ export function PdfViewer({
         key={relPath}
         vaultId={vaultId}
         relPath={relPath}
+        tabId={tabId}
         page={page}
         search={search}
         len={len}
@@ -454,21 +460,44 @@ export function PdfViewer({
 function PdfBody({
   vaultId,
   relPath,
+  tabId,
   page: targetPage,
   search: targetSearch,
   len: targetLen
 }: {
   vaultId: string
   relPath: string
+  tabId?: string
   page?: number
   search?: string
   len?: number
 }): React.JSX.Element {
   const scrollerRef = useRef<HTMLDivElement>(null)
+  // Reading position across tab switches. The tag is the tab's citation
+  // target: a remembered position is restored only while the target is the
+  // one it was saved with — a new citation still jumps (see the target effect).
+  const targetTag = `${targetPage ?? ''}|${targetSearch ?? ''}|${targetLen ?? ''}`
+  const {
+    scrollerRef: attachMemory,
+    onScroll: rememberPosition,
+    restoredTagRef
+  } = useScrollMemory(tabId, targetTag)
+  const attachScroller = useCallback(
+    (el: HTMLDivElement | null): void => {
+      scrollerRef.current = el
+      attachMemory(el)
+    },
+    [attachMemory]
+  )
   const pageTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
   const firstPageRender = useRef(true)
   const [doc, setDoc] = useState<PDFDocumentProxy | null>(null)
   const [numPages, setNumPages] = useState(0)
+  /** Each page's width/height, known before anything is drawn: the page list
+   * then has its final layout from the start (its canvases are sized by CSS
+   * from these), so nothing shifts as the pages render. NaN = a page that
+   * could not be read; its canvas keeps its intrinsic shape. */
+  const [pageAspects, setPageAspects] = useState<number[]>([])
   const [page, setPage] = useState(1)
   const [pageVisible, setPageVisible] = useState(false)
   const [pageDraft, setPageDraft] = useState<string | null>(null)
@@ -597,6 +626,24 @@ function PdfBody({
           void task.destroy()
           return
         }
+        // Each page's shape before the page list renders (no drawing: a
+        // viewport is cheap), so the list is laid out once and for all.
+        const aspects = await Promise.all(
+          Array.from({ length: loaded.numPages }, (_, i) =>
+            loaded
+              .getPage(i + 1)
+              .then((pdfPage) => {
+                const vp = pdfPage.getViewport({ scale: 1 })
+                return vp.width / vp.height
+              })
+              .catch(() => Number.NaN)
+          )
+        )
+        if (cancelled) {
+          void task.destroy()
+          return
+        }
+        setPageAspects(aspects)
         setDoc(loaded)
         setNumPages(loaded.numPages)
         setPage(1)
@@ -874,6 +921,10 @@ function PdfBody({
 
     // Expose the deferred re-render to the zoom effect.
     pagesRenderRef.current = renderAll
+    // Size the pages now, in the commit that added them, rather than in a
+    // later frame: the layout is final before anything measures it (a
+    // citation jump, a remembered reading position).
+    applySizes()
     renderAll()
     const observer = new ResizeObserver(() => {
       // Live CSS rescale while the pane is being dragged; crisp re-render
@@ -1551,6 +1602,13 @@ function PdfBody({
     silentHighlightRef.current = targetSearch ?? ''
     targetPageRef.current = targetPage
     if (doc === null) return
+    // Back on this tab with its reading position remembered: that position
+    // wins over the citation target — no re-jump and no highlight, as after
+    // any press on the document. The position was saved with this same target.
+    if (restoredTagRef.current === targetTag) {
+      silentHighlightRef.current = ''
+      return
+    }
     if (targetPage !== undefined) jumpToPage(targetPage)
     if (silentHighlightRef.current !== '') {
       // Only the cited page is scanned; the search falls back to the whole
@@ -1561,7 +1619,7 @@ function PdfBody({
         targetLen
       )
     }
-  }, [targetPage, targetSearch, targetLen, doc, jumpToPage, runSearch])
+  }, [targetPage, targetSearch, targetLen, targetTag, doc, jumpToPage, runSearch, restoredTagRef])
 
   const commitPageEdit = (): void => {
     if (pageCancelRef.current) {
@@ -1677,8 +1735,9 @@ function PdfBody({
         </div>
       )}
       <div
-        ref={scrollerRef}
+        ref={attachScroller}
         className="min-h-0 flex-1 overflow-auto"
+        onScroll={rememberPosition}
         onPointerDown={() => {
           // Any press on the document — a click, a drag to select text, a
           // right-click — retires the citation's silent highlight: the user
@@ -1701,7 +1760,17 @@ function PdfBody({
                 data-page-wrapper={i + 1}
                 className="relative overflow-hidden rounded-md bg-white shadow-lg"
               >
-                <canvas data-page={i + 1} className="block w-full" />
+                <canvas
+                  data-page={i + 1}
+                  className="block w-full"
+                  // The page's shape, so the box is right before its bitmap
+                  // exists (and stays put once it does).
+                  style={
+                    Number.isFinite(pageAspects[i])
+                      ? { aspectRatio: String(pageAspects[i]) }
+                      : undefined
+                  }
+                />
                 <div className="annotationLayer" />
                 <div data-text-layer={i + 1} className="textLayer" />
               </div>

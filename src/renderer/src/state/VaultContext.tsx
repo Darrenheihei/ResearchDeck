@@ -2,6 +2,7 @@ import { createContext, useCallback, useContext, useEffect, useRef, useState } f
 import type { ReactNode } from 'react'
 import type { SessionTab, Theme, VaultSession, VaultSummary, VaultTree } from '@shared/types'
 import { vaultClient } from '@renderer/lib/vaultClient'
+import { useToast } from './ToastContext'
 
 export interface ActiveVault {
   vault: VaultSummary
@@ -9,19 +10,12 @@ export interface ActiveVault {
   tree: VaultTree
 }
 
-export interface Banner {
-  kind: 'error' | 'info'
-  text: string
-}
-
 interface VaultContextValue {
   ready: boolean
   vaults: VaultSummary[]
   active: ActiveVault | null
   theme: Theme
-  banner: Banner | null
-  setBanner(banner: Banner | null): void
-  toggleTheme(): void
+  setTheme(theme: Theme): void
   openVault(id: string): Promise<boolean>
   createExisting(path: string): Promise<VaultSummary>
   createNew(name: string, parentPath: string): Promise<VaultSummary>
@@ -63,7 +57,9 @@ export function VaultProvider({ children }: { children: ReactNode }): React.JSX.
   const [vaults, setVaults] = useState<VaultSummary[]>([])
   const [active, setActive] = useState<ActiveVault | null>(null)
   const [theme, setThemeState] = useState<Theme>('light')
-  const [banner, setBanner] = useState<Banner | null>(null)
+  // Failures (opening a vault, reading its tree, booting) are reported as
+  // toasts — they show wherever the user is.
+  const toast = useToast()
   const saveTimer = useRef<number | null>(null)
 
   const refreshList = useCallback(async (): Promise<void> => {
@@ -76,15 +72,14 @@ export function VaultProvider({ children }: { children: ReactNode }): React.JSX.
       try {
         const opened = await vaultClient.open(id)
         setActive(opened)
-        setBanner(null)
         await refreshList()
         return true
       } catch (err) {
-        setBanner({ kind: 'error', text: errorMessage(err) })
+        toast.push('error', errorMessage(err))
         return false
       }
     },
-    [refreshList]
+    [refreshList, toast]
   )
 
   // Boot: load settings + vault list, auto-open the last used vault.
@@ -110,7 +105,7 @@ export function VaultProvider({ children }: { children: ReactNode }): React.JSX.
           if (!cancelled) setActive(opened)
         }
       } catch (err) {
-        if (!cancelled) setBanner({ kind: 'error', text: errorMessage(err) })
+        if (!cancelled) toast.push('error', errorMessage(err))
       } finally {
         if (!cancelled) setReady(true)
       }
@@ -118,15 +113,15 @@ export function VaultProvider({ children }: { children: ReactNode }): React.JSX.
     return () => {
       cancelled = true
     }
-  }, [])
+  }, [toast])
 
-  const toggleTheme = useCallback((): void => {
-    setThemeState((prev) => {
-      const next: Theme = prev === 'dark' ? 'light' : 'dark'
-      applyTheme(next)
-      vaultClient.setTheme(next).catch(() => undefined)
-      return next
-    })
+  // Chosen explicitly from the settings page: applied at once, then persisted
+  // (fire-and-forget — the next launch reads it back). Outside the state
+  // updater so a StrictMode double-invoke never repeats the side effects.
+  const setTheme = useCallback((next: Theme): void => {
+    setThemeState(next)
+    applyTheme(next)
+    vaultClient.setTheme(next).catch(() => undefined)
   }, [])
 
   const persistSession = useCallback((vaultId: string, session: VaultSession): void => {
@@ -313,18 +308,16 @@ export function VaultProvider({ children }: { children: ReactNode }): React.JSX.
       const tree = await vaultClient.readTree(active.vault.id)
       setActive((prev) => (prev && prev.vault.id === active.vault.id ? { ...prev, tree } : prev))
     } catch (err) {
-      setBanner({ kind: 'error', text: errorMessage(err) })
+      toast.push('error', errorMessage(err))
     }
-  }, [active])
+  }, [active, toast])
 
   const value: VaultContextValue = {
     ready,
     vaults,
     active,
     theme,
-    banner,
-    setBanner,
-    toggleTheme,
+    setTheme,
     openVault,
     createExisting,
     createNew,

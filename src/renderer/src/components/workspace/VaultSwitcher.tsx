@@ -1,7 +1,7 @@
 import { useRef, useState } from 'react'
 import type { VaultSummary } from '@shared/types'
 import { btnGhost } from '../../lib/ui'
-import { ChevronDownIcon, FolderIcon } from '../icons'
+import { ChevronDownIcon, FolderClosedIcon } from '../icons'
 
 interface VaultSwitcherProps {
   vaults: VaultSummary[]
@@ -75,17 +75,25 @@ export function VaultSwitcher({
           ref={buttonRef}
           type="button"
           title={activeName ? `Switch vault — ${activeName}` : 'Switch vault'}
-          className="flex h-9 w-9 items-center justify-center rounded-lg text-ink-soft transition-colors hover:bg-accent-soft hover:text-accent"
+          // The icon variant lives in the sidebar rail, a window drag region:
+          // without `no-drag` the OS swallows the click.
+          className="no-drag flex h-9 w-9 items-center justify-center rounded-lg text-ink-soft transition-colors hover:bg-accent-soft hover:text-accent"
           onClick={toggle}
         >
-          <FolderIcon className="h-5 w-5" />
+          <FolderClosedIcon className="h-5 w-5" />
         </button>
       )}
       {open && position && (
         <>
-          <div className="fixed inset-0 z-40" onClick={() => setOpen(false)} />
+          {/* Captures every click while open — `no-drag`, or the stretch over
+              a drag region (the rail) would drag the window. Note that
+              `-webkit-app-region` is inherited: the popover below must opt out
+              too — it comes after this backdrop in DOM order, and Chromium
+              applies the regions in that order, so it would otherwise re-add
+              `drag` over its own area and its buttons would be dead. */}
+          <div className="no-drag fixed inset-0 z-40" onClick={() => setOpen(false)} />
           <div
-            className="fixed z-50 w-72 rounded-xl border border-line bg-surface p-1 shadow-xl"
+            className="no-drag fixed z-50 w-72 rounded-xl border border-line bg-surface p-1 shadow-xl"
             style={{ left: position.left, bottom: position.bottom }}
           >
             {vaults.map((vault) => (

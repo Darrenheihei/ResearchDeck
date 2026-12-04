@@ -70,10 +70,39 @@ body {
   -webkit-app-region: no-drag;
 }
 
+/* Tailwind v4's preflight leaves <button> with the default arrow. Anything
+   that acts like a button gets the pointer back; in the base layer so an
+   explicit cursor-* utility (e.g. disabled:cursor-not-allowed) still wins. */
+@layer base {
+  :is(button, [role='button'], select, summary):not(:disabled, [aria-disabled='true']) {
+    cursor: pointer;
+  }
+}
+
 /* Message/content text: highlightable and copyable (chrome stays unselectable). */
 .selectable {
   user-select: text;
   cursor: text;
+}
+
+/* Toasts arrive from the top edge; reduced-motion users get no motion. */
+@keyframes toast-in {
+  from {
+    opacity: 0;
+    transform: translateY(-8px);
+  }
+  to {
+    opacity: 1;
+    transform: none;
+  }
+}
+.toast-in {
+  animation: toast-in 160ms ease-out;
+}
+@media (prefers-reduced-motion: reduce) {
+  .toast-in {
+    animation: none;
+  }
 }
 
 /* pdf.js text layer: transparent text spans over the page canvas so document
