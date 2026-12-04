@@ -1,7 +1,7 @@
 import { useState } from 'react'
 import { useVault } from '../../state/VaultContext'
 import { btnGhost, btnIcon } from '../../lib/ui'
-import { FolderOpenIcon, MoonIcon, PlusIcon, SunIcon } from '../icons'
+import { FolderOpenIcon, PlusIcon, SettingsIcon } from '../icons'
 import { CreateExistingModal } from './CreateExistingModal'
 import { CreateNewModal } from './CreateNewModal'
 import { RenameVaultModal } from './RenameVaultModal'
@@ -12,6 +12,7 @@ import type { VaultSummary } from '@shared/types'
 interface SetupScreenProps {
   hasActive: boolean
   onWorkspace(): void
+  onOpenSettings(): void
 }
 
 type DialogState =
@@ -21,8 +22,12 @@ type DialogState =
   | { kind: 'rename'; target: VaultSummary }
   | { kind: 'remove'; target: VaultSummary }
 
-export function SetupScreen({ hasActive, onWorkspace }: SetupScreenProps): React.JSX.Element {
-  const { vaults, active, banner, setBanner, theme, toggleTheme } = useVault()
+export function SetupScreen({
+  hasActive,
+  onWorkspace,
+  onOpenSettings
+}: SetupScreenProps): React.JSX.Element {
+  const { vaults, active, banner, setBanner } = useVault()
   const [dialog, setDialog] = useState<DialogState>({ kind: 'none' })
   const isMac = window.electron.process.platform === 'darwin'
 
@@ -42,10 +47,10 @@ export function SetupScreen({ hasActive, onWorkspace }: SetupScreenProps): React
           <button
             type="button"
             className={`${btnIcon} no-drag`}
-            onClick={toggleTheme}
-            title={theme === 'dark' ? 'Switch to light mode' : 'Switch to dark mode'}
+            onClick={onOpenSettings}
+            title="Settings"
           >
-            {theme === 'dark' ? <SunIcon /> : <MoonIcon />}
+            <SettingsIcon className="h-4 w-4" />
           </button>
         </div>
 

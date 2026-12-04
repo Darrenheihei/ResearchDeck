@@ -21,7 +21,7 @@ interface VaultContextValue {
   theme: Theme
   banner: Banner | null
   setBanner(banner: Banner | null): void
-  toggleTheme(): void
+  setTheme(theme: Theme): void
   openVault(id: string): Promise<boolean>
   createExisting(path: string): Promise<VaultSummary>
   createNew(name: string, parentPath: string): Promise<VaultSummary>
@@ -120,13 +120,13 @@ export function VaultProvider({ children }: { children: ReactNode }): React.JSX.
     }
   }, [])
 
-  const toggleTheme = useCallback((): void => {
-    setThemeState((prev) => {
-      const next: Theme = prev === 'dark' ? 'light' : 'dark'
-      applyTheme(next)
-      vaultClient.setTheme(next).catch(() => undefined)
-      return next
-    })
+  // Chosen explicitly from the settings page: applied at once, then persisted
+  // (fire-and-forget — the next launch reads it back). Outside the state
+  // updater so a StrictMode double-invoke never repeats the side effects.
+  const setTheme = useCallback((next: Theme): void => {
+    setThemeState(next)
+    applyTheme(next)
+    vaultClient.setTheme(next).catch(() => undefined)
   }, [])
 
   const persistSession = useCallback((vaultId: string, session: VaultSession): void => {
@@ -324,7 +324,7 @@ export function VaultProvider({ children }: { children: ReactNode }): React.JSX.
     theme,
     banner,
     setBanner,
-    toggleTheme,
+    setTheme,
     openVault,
     createExisting,
     createNew,

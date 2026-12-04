@@ -70,6 +70,15 @@ body {
   -webkit-app-region: no-drag;
 }
 
+/* Tailwind v4's preflight leaves <button> with the default arrow. Anything
+   that acts like a button gets the pointer back; in the base layer so an
+   explicit cursor-* utility (e.g. disabled:cursor-not-allowed) still wins. */
+@layer base {
+  :is(button, [role='button'], select, summary):not(:disabled, [aria-disabled='true']) {
+    cursor: pointer;
+  }
+}
+
 /* Message/content text: highlightable and copyable (chrome stays unselectable). */
 .selectable {
   user-select: text;

@@ -8,10 +8,11 @@ import { MarkdownViewer } from './MarkdownViewer'
 import { PdfViewer } from './PdfViewer'
 import { VaultSwitcher } from './VaultSwitcher'
 import { pasteAsCitation } from './markdown/pasteCitation'
-import { ChevronLeftIcon, FileIcon, FolderIcon, MoonIcon, RefreshIcon, SunIcon } from '../icons'
+import { ChevronLeftIcon, FileIcon, FolderIcon, RefreshIcon, SettingsIcon } from '../icons'
 
 interface WorkspaceScreenProps {
   onManage(): void
+  onOpenSettings(): void
 }
 
 const SIDEBAR_MIN = 180
@@ -28,13 +29,14 @@ function findNode(node: VaultNode, relPath: string): VaultNode | null {
   return null
 }
 
-export function WorkspaceScreen({ onManage }: WorkspaceScreenProps): React.JSX.Element | null {
+export function WorkspaceScreen({
+  onManage,
+  onOpenSettings
+}: WorkspaceScreenProps): React.JSX.Element | null {
   const {
     active,
     vaults,
     openVault,
-    theme,
-    toggleTheme,
     openFile,
     pinFile,
     pinTab,
@@ -217,13 +219,8 @@ export function WorkspaceScreen({ onManage }: WorkspaceScreenProps): React.JSX.E
                   onManage={onManage}
                 />
               </div>
-              <button
-                type="button"
-                className={btnIcon}
-                onClick={toggleTheme}
-                title={theme === 'dark' ? 'Switch to light mode' : 'Switch to dark mode'}
-              >
-                {theme === 'dark' ? <SunIcon /> : <MoonIcon />}
+              <button type="button" className={btnIcon} onClick={onOpenSettings} title="Settings">
+                <SettingsIcon className="h-4 w-4" />
               </button>
             </div>
           </div>
@@ -257,10 +254,10 @@ export function WorkspaceScreen({ onManage }: WorkspaceScreenProps): React.JSX.E
                 <button
                   type="button"
                   className="no-drag flex h-9 w-9 items-center justify-center rounded-lg text-ink-soft transition-colors hover:bg-accent-soft hover:text-accent"
-                  onClick={toggleTheme}
-                  title={theme === 'dark' ? 'Switch to light mode' : 'Switch to dark mode'}
+                  onClick={onOpenSettings}
+                  title="Settings"
                 >
-                  {theme === 'dark' ? <SunIcon /> : <MoonIcon />}
+                  <SettingsIcon className="h-5 w-5" />
                 </button>
               </div>
             </div>
