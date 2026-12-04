@@ -37,6 +37,7 @@ const api: ResearchDeckApi = {
     readFile: (payload) => ipcRenderer.invoke('vault:readFile', payload),
     writeFile: (payload) => ipcRenderer.invoke('vault:writeFile', payload),
     importFile: (payload) => ipcRenderer.invoke('vault:importFile', payload),
+    referenceFile: (payload) => ipcRenderer.invoke('vault:referenceFile', payload),
     resolvePdfRef: (payload) => ipcRenderer.invoke('vault:resolvePdfRef', payload),
     revealPath: (payload) => ipcRenderer.invoke('vault:revealPath', payload)
   }

@@ -1,6 +1,7 @@
 import { promises as fsp } from 'node:fs'
 import { homedir } from 'node:os'
 import { basename, extname, relative, resolve, sep } from 'node:path'
+import { pathToFileURL } from 'node:url'
 import { dialog, ipcMain, shell, clipboard, ClipboardItem, BrowserWindow, Menu } from 'electron'
 import { ASSETS_DIR, ATTACHMENTS_DIR } from '@shared/types'
 import type { AppSettings, PdfCitationPayload, Result, VaultErrorCode } from '@shared/types'
@@ -135,6 +136,18 @@ async function mediaImportFolder(root: string, noteRelPath: unknown): Promise<st
   return ATTACHMENTS_DIR
 }
 
+/** Moves a file, across volumes too: a rename works within one, elsewhere
+ * (EXDEV) the file is copied and the original removed. */
+async function moveFile(source: string, target: string): Promise<void> {
+  try {
+    await fsp.rename(source, target)
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code !== 'EXDEV') throw err
+    await fsp.copyFile(source, target)
+    await fsp.unlink(source)
+  }
+}
+
 export function registerIpcHandlers(): void {
   ipcMain.handle('app:getSettings', () => wrap(readSettings))
 
@@ -215,9 +228,26 @@ export function registerIpcHandlers(): void {
         relPath = `${dir}/${stem}-${n}${ext}`
       }
       const target = resolve(root, relPath)
-      if (absPath !== undefined) await fsp.copyFile(absPath, target)
-      else await fsp.writeFile(target, data as Uint8Array)
+      if (absPath !== undefined) {
+        // Moved when asked (the file leaves its current location), else copied.
+        if (record.mode === 'move') await moveFile(absPath, target)
+        else await fsp.copyFile(absPath, target)
+      } else await fsp.writeFile(target, data as Uint8Array)
       return { relPath }
+    })
+  )
+
+  // A file from outside every vault that a note references where it is: the
+  // note links to it by its `file://` URL, and the vault protocol serves it to
+  // the editor (`researchdeck://external/…`). Only an existing regular file.
+  ipcMain.handle('vault:referenceFile', (_event, payload) =>
+    wrap(async () => {
+      const absPath = asString(asRecord(payload), 'absPath')
+      const stat = await fsp.stat(absPath).catch(() => null)
+      if (stat === null || !stat.isFile()) {
+        throw new VaultOpError('NOT_FOUND', 'File not found.')
+      }
+      return { fileUrl: pathToFileURL(absPath).href }
     })
   )
 

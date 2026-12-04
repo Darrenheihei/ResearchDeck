@@ -25,6 +25,7 @@ import {
 import { openCitation } from './markdown/CitationInline'
 import { decodeCitationHtml } from '@shared/citation'
 import { BlockSideMenu } from './markdown/SideMenuOffset'
+import { ImportModeDialog } from './markdown/ImportModeDialog'
 import { useScrollMemory } from './useScrollMemory'
 import { EditorFormattingToolbar } from './markdown/FormattingToolbar'
 import {
@@ -55,7 +56,7 @@ import { useToast } from '../../state/ToastContext'
 import { parseFrontmatter } from './markdown/frontmatter'
 import type { FrontmatterData, FrontmatterValue } from './markdown/frontmatter'
 import { DatePicker } from './markdown/DatePicker'
-import type { PdfRefResolution } from '@shared/types'
+import type { ImportMode, PdfRefResolution } from '@shared/types'
 import { updateBody } from '../../lib/vaultClient'
 import { revealablePath } from '../../lib/ui'
 import { registerBodyEditor } from './markdown/editorRegistry'
@@ -239,22 +240,44 @@ function BodyEditor({
   const [initialOnce] = useState(initial)
   const { openFile, refreshTree } = useVault()
   const toast = useToast()
+  // An external file brought into the editor: the user chooses how the note
+  // keeps it (ImportModeDialog). One prompt at a time; the files of a
+  // multi-file drop queue up behind it.
+  const importQueueRef = useRef<Array<{ file: File; resolve: (mode: ImportMode | null) => void }>>(
+    []
+  )
+  const [importPrompt, setImportPrompt] = useState<{ file: File } | null>(null)
+  const chooseImportMode = useCallback(
+    (file: File): Promise<ImportMode | null> =>
+      new Promise((resolve) => {
+        importQueueRef.current.push({ file, resolve })
+        setImportPrompt((current) => current ?? { file })
+      }),
+    []
+  )
+  const settleImport = useCallback((mode: ImportMode | null): void => {
+    importQueueRef.current.shift()?.resolve(mode)
+    setImportPrompt(importQueueRef.current[0] ?? null)
+  }, [])
+
   // A file dropped into or pasted into the editor (BlockNote routes it to the
-  // image/video block its MIME type matches) is stored next to this note, in
-  // its `assets` folder when the vault has one — else under the vault's
-  // attachments folder — and shown through the vault protocol (MediaBlock.tsx).
+  // image/video block its MIME type matches) is copied, moved or referenced —
+  // as chosen when it is brought in — next to this note, and shown through
+  // the vault protocol (MediaBlock.tsx).
   const editor = useCreateBlockNote(
     {
       schema: bodySchema,
       uploadFile: async (file) => {
-        // BlockNote drops the error of a failed upload silently (the block it
-        // inserted just stays empty), so it is reported here.
         try {
-          const { relPath: mediaPath } = await importMediaFile(vaultId, file, relPath)
-          void refreshTree()
-          return vaultMediaUrl(vaultId, mediaPath)
+          // Pasted data has no file behind it: it can only be stored.
+          const mode =
+            window.fileBridge.getPathForFile(file) === '' ? 'copy' : await chooseImportMode(file)
+          if (mode === null) return '' // declined: nothing is embedded
+          const url = await importMediaFile(vaultId, file, relPath, mode)
+          if (mode !== 'reference') void refreshTree()
+          return url
         } catch (err) {
-          console.error('[viewer] Failed to store the dropped file in the vault:', err)
+          console.error('[viewer] Failed to bring the file into the vault:', err)
           toast.push(
             'error',
             `Could not embed "${file.name}": ${err instanceof Error ? err.message : String(err)}`
@@ -263,7 +286,7 @@ function BodyEditor({
         }
       }
     },
-    [initialOnce, relPath, toast]
+    [initialOnce, relPath, toast, chooseImportMode]
   )
   // Dev-only: the live editor on `window`, to inspect editor UI from the
   // DevTools console (e.g. `__rdEditor.getExtension('sideMenu')`).
@@ -616,9 +639,11 @@ function BodyEditor({
       // An empty block under the pointer (a fresh paragraph) becomes the media
       // block itself; otherwise one is inserted where the pointer landed —
       // beside the block, or inside a list item — or at the end.
+      const emptyUnder =
+        at !== null && Array.isArray(at.block.content) && at.block.content.length === 0 ? at : null
       const id =
-        at !== null && Array.isArray(at.block.content) && at.block.content.length === 0
-          ? editor.updateBlock(at.block, partial).id
+        emptyUnder !== null
+          ? editor.updateBlock(emptyUnder.block, partial).id
           : at !== null
             ? editor.insertBlocks([partial], at.block, at.placement)[0]?.id
             : last === undefined
@@ -627,14 +652,15 @@ function BodyEditor({
       if (id === undefined) return
       try {
         // A vault file (dragged from the file tree) is referenced where it
-        // is; an OS file is stored first.
+        // is; an OS file is brought in as chosen (nothing, if declined).
         const url =
           drop.source === 'vault'
             ? vaultMediaUrl(vaultId, drop.relPath)
             : editor.uploadFile === undefined
               ? undefined
               : await editor.uploadFile(drop.file, id)
-        if (typeof url === 'string') editor.updateBlock({ id }, { props: { url } })
+        if (typeof url === 'string' && url !== '') editor.updateBlock({ id }, { props: { url } })
+        else if (emptyUnder === null && drop.source !== 'vault') editor.removeBlocks([id]) // declined: the placeholder goes
       } catch (err) {
         console.error('[viewer] Failed to embed the dropped file:', err)
         toast.push(
@@ -923,6 +949,9 @@ function BodyEditor({
             citationHideApiRef.current.schedule()
           }}
         />
+      )}
+      {importPrompt !== null && (
+        <ImportModeDialog fileName={importPrompt.file.name} onChoose={settleImport} />
       )}
     </div>
   )

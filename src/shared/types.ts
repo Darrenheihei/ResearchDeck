@@ -73,6 +73,11 @@ export const ATTACHMENTS_DIR = 'attachments'
  * `attachments`. Never created: a note without one keeps the default. */
 export const ASSETS_DIR = 'assets'
 
+/** How a note keeps a file brought in from outside the vault: a copy is
+ * stored in the vault (the original stays where it is), the file is moved
+ * into the vault, or it is referenced where it is. */
+export type ImportMode = 'copy' | 'move' | 'reference'
+
 /** Result of resolving a `PDF` frontmatter reference. `not-pdf` is an
  * existing file that is not a PDF (a note, an image, …): inside the vault it
  * carries `relPath`, outside it `absPath` — it can be opened or revealed, but
@@ -158,14 +163,19 @@ export interface ResearchDeckApi {
      * copied from `absPath` (a file from the computer) or written from `data`
      * (pasted). It goes into the `assets` folder next to `noteRelPath` (the
      * note receiving it) when the vault has one, otherwise into the vault's
-     * attachments folder. A name clash gets a `-2`, `-3`… suffix. */
+     * attachments folder. A name clash gets a `-2`, `-3`… suffix. With
+     * `mode: 'move'` the source file is moved rather than copied. */
     importFile(payload: {
       id: string
       name: string
       noteRelPath?: string
+      mode?: 'copy' | 'move'
       absPath?: string
       data?: Uint8Array
     }): Promise<Result<{ relPath: string }>>
+    /** A file outside every vault, to be referenced where it is: its `file://`
+     * URL, once it is checked to be an existing regular file. */
+    referenceFile(payload: { absPath: string }): Promise<Result<{ fileUrl: string }>>
     resolvePdfRef(payload: { id: string; ref: string }): Promise<Result<PdfRefResolution>>
     revealPath(payload: { absPath: string }): Promise<Result<null>>
   }

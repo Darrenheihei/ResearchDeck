@@ -216,7 +216,7 @@ function MediaView({
               drop.source === 'vault'
                 ? vaultMediaUrl(active.vault.id, drop.relPath)
                 : await editor.uploadFile?.(drop.file, block.id)
-            if (typeof url !== 'string') return
+            if (typeof url !== 'string' || url === '') return // declined: the card stays
             editor.updateBlock({ id: block.id }, { props: { url, name } })
           } catch (err) {
             console.error('[media] Failed to embed the dropped file:', err)
