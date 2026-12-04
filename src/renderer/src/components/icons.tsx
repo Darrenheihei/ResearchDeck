@@ -4,11 +4,14 @@ export {
   ChevronLeft as ChevronLeftIcon,
   ChevronRight as ChevronRightIcon,
   ChevronUp as ChevronUpIcon,
+  CircleAlert as CircleAlertIcon,
+  CircleCheck as CircleCheckIcon,
   File as FileIcon,
   FileSignature as FileSignatureIcon,
   Folder as FolderIcon,
   FolderClosed as FolderClosedIcon,
   FolderOpen as FolderOpenIcon,
+  Info as InfoIcon,
   LibraryBig as LibraryBigIcon,
   Minus as MinusIcon,
   Moon as MoonIcon,
@@ -22,6 +25,7 @@ export {
   Subscript as SubscriptIcon,
   Superscript as SuperscriptIcon,
   Link as LinkIcon,
+  TriangleAlert as TriangleAlertIcon,
   Trash2 as TrashIcon,
   X as XIcon
 } from 'lucide-react'

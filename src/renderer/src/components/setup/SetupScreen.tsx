@@ -27,7 +27,7 @@ export function SetupScreen({
   onWorkspace,
   onOpenSettings
 }: SetupScreenProps): React.JSX.Element {
-  const { vaults, active, banner, setBanner } = useVault()
+  const { vaults, active } = useVault()
   const [dialog, setDialog] = useState<DialogState>({ kind: 'none' })
   const isMac = window.electron.process.platform === 'darwin'
 
@@ -53,23 +53,6 @@ export function SetupScreen({
             <SettingsIcon className="h-4 w-4" />
           </button>
         </div>
-
-        {banner && (
-          <div
-            className={`mt-4 flex items-center justify-between rounded-lg px-3 py-2 text-xs ${
-              banner.kind === 'error' ? 'bg-danger-soft text-danger' : 'bg-accent-soft text-accent'
-            }`}
-          >
-            <span>{banner.text}</span>
-            <button
-              type="button"
-              className="ml-3 opacity-70 transition-opacity hover:opacity-100"
-              onClick={() => setBanner(null)}
-            >
-              Dismiss
-            </button>
-          </div>
-        )}
 
         {hasActive && (
           <div className="mt-6 flex items-center justify-between rounded-xl border border-line bg-surface-raised px-4 py-3">

@@ -85,6 +85,26 @@ body {
   cursor: text;
 }
 
+/* Toasts arrive from the top edge; reduced-motion users get no motion. */
+@keyframes toast-in {
+  from {
+    opacity: 0;
+    transform: translateY(-8px);
+  }
+  to {
+    opacity: 1;
+    transform: none;
+  }
+}
+.toast-in {
+  animation: toast-in 160ms ease-out;
+}
+@media (prefers-reduced-motion: reduce) {
+  .toast-in {
+    animation: none;
+  }
+}
+
 /* pdf.js text layer: transparent text spans over the page canvas so document
    text is selectable/copyable with aligned highlights. Block below is the
    official text layer stylesheet from pdfjs-dist (pdf_viewer.css), which

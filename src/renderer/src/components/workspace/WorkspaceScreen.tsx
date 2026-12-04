@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState } from 'react'
 import type { ComponentType } from 'react'
 import type { VaultNode } from '@shared/types'
 import { useVault } from '../../state/VaultContext'
+import { useToast } from '../../state/ToastContext'
 import { baseName, humanSize, isMarkdownFile, isPdfFile } from '../../lib/ui'
 import { forgetScroll, pruneScrollMemory } from '../../lib/scrollMemory'
 import { TabBar } from './TabBar'
@@ -9,12 +10,12 @@ import { FileTree } from './FileTree'
 import { MarkdownViewer } from './MarkdownViewer'
 import { PdfViewer } from './PdfViewer'
 import { VaultSwitcher } from './VaultSwitcher'
+import { SettingsScreen } from '../settings/SettingsScreen'
 import { pasteAsCitation } from './markdown/pasteCitation'
 import { ChevronLeftIcon, FileIcon, FolderIcon, RefreshIcon, SettingsIcon } from '../icons'
 
 interface WorkspaceScreenProps {
   onManage(): void
-  onOpenSettings(): void
 }
 
 /** Panels the sidebar rail can open to its right. A new group is one entry
@@ -62,10 +63,7 @@ function findNode(node: VaultNode, relPath: string): VaultNode | null {
   return null
 }
 
-export function WorkspaceScreen({
-  onManage,
-  onOpenSettings
-}: WorkspaceScreenProps): React.JSX.Element | null {
+export function WorkspaceScreen({ onManage }: WorkspaceScreenProps): React.JSX.Element | null {
   const {
     active,
     vaults,
@@ -76,9 +74,9 @@ export function WorkspaceScreen({
     reorderTab,
     closeTab,
     activateTab,
-    refreshTree,
-    setBanner
+    refreshTree
   } = useVault()
+  const toast = useToast()
   const isMac = window.electron.process.platform === 'darwin'
   const [openGroup, setOpenGroup] = useState<SidebarGroup | null>(readOpenGroup)
   // Storage mirrors the state (also completes the legacy-key migration).
@@ -95,17 +93,51 @@ export function WorkspaceScreen({
   const resizeDrag = useRef<{ startX: number; startWidth: number } | null>(null)
   const [isResizing, setIsResizing] = useState(false)
 
-  const filesOpen = openGroup === 'files'
+  // The settings page is a rail view too, exclusive with the panels: while it
+  // shows, the panels are collapsed (their state is kept, so they return when
+  // the user goes back to a tab) and the tab strip is hidden.
+  const [settingsOpen, setSettingsOpen] = useState(false)
+  const filesOpen = openGroup === 'files' && !settingsOpen
   const titleSlack = isMac ? TITLE_SLACK_MAC : 0
 
-  /** Rail button: open the group's panel, or close it when already showing. */
+  /** Rail button: open the group's panel, or close it when already showing;
+   * from the settings page, open the panel — which leaves the page. */
   const toggleGroup = (id: SidebarGroup): void => {
+    if (settingsOpen) {
+      setSettingsOpen(false)
+      setOpenGroup(id)
+      return
+    }
     setOpenGroup(openGroup === id ? null : id)
   }
 
   const closeSidebar = (): void => {
     setOpenGroup(null)
   }
+
+  // The settings page shows in place of the active tab: any navigation — a
+  // tab, a file — simply leaves it.
+  const selectTab = useCallback(
+    (tabId: string): void => {
+      setSettingsOpen(false)
+      activateTab(tabId)
+    },
+    [activateTab]
+  )
+  const openFileFromTree = useCallback(
+    (relPath: string): void => {
+      setSettingsOpen(false)
+      openFile(relPath)
+    },
+    [openFile]
+  )
+  const pinFileFromTree = useCallback(
+    (relPath: string): void => {
+      setSettingsOpen(false)
+      pinFile(relPath)
+    },
+    [pinFile]
+  )
 
   const persistWidth = (width: number): void => {
     localStorage.setItem('rd-sidebar-width', String(width))
@@ -119,17 +151,21 @@ export function WorkspaceScreen({
       if (active === null) return
       const result = await pasteAsCitation(active.vault.id, relPath, atCaret)
       if (result === 'pasted') {
-        if (!atCaret) openFile(relPath, true)
+        // The note opens to show the citation — leaving the settings page.
+        if (!atCaret) {
+          setSettingsOpen(false)
+          openFile(relPath, true)
+        }
       } else if (result === 'empty') {
-        setBanner({
-          kind: 'info',
-          text: 'Nothing to paste as a citation — copy a passage with "Copy as citation", a link or some text first.'
-        })
+        toast.push(
+          'info',
+          'Nothing to paste as a citation — copy a passage with "Copy as citation", a link or some text first.'
+        )
       } else {
-        setBanner({ kind: 'error', text: 'Could not paste the citation into this note.' })
+        toast.push('error', 'Could not paste the citation into this note.')
       }
     },
-    [active, openFile, setBanner]
+    [active, openFile, toast]
   )
   // Subscribed once for the whole workspace; the latest handler is read
   // through a ref, so context callbacks changing identity never resubscribe.
@@ -197,7 +233,8 @@ export function WorkspaceScreen({
     <div className="flex h-screen flex-col bg-surface text-ink">
       {/* Title bar. The rail's column and the open panel's column continue to
           the top edge (the macOS window controls sit on them); the rest is the
-          tab strip. The whole strip drags the window. */}
+          tab strip — or, with the settings page, one whole raised bar. The
+          whole strip drags the window. */}
       <div className="drag-region flex h-9 shrink-0 items-stretch">
         {/* Top-left region: one whole raised block, left empty for the macOS
             window controls, that continues the rail's column (and the open
@@ -205,20 +242,27 @@ export function WorkspaceScreen({
             panel is closed it still spans the rail plus the slack that keeps
             the first tab clear of the window controls. */}
         <div
-          className={`shrink-0 border-b border-r border-line bg-surface-raised motion-reduce:transition-none ${
+          className={`shrink-0 border-b border-line bg-surface-raised motion-reduce:transition-none ${
             isResizing ? '' : 'transition-[width] duration-200 ease-in-out'
-          }`}
+          } ${filesOpen ? 'border-r' : ''}`}
           style={{ width: RAIL_WIDTH + (filesOpen ? sidebarWidth : titleSlack) }}
         />
         <div className="flex min-w-0 flex-1 items-stretch">
-          <TabBar
-            tabs={active.session.tabs}
-            activeTabId={active.session.activeTabId}
-            onSelect={activateTab}
-            onClose={handleCloseTab}
-            onPinTab={pinTab}
-            onReorderTab={reorderTab}
-          />
+          {settingsOpen ? (
+            // No tabs while the settings page shows: the title bar is one
+            // whole raised bar (the block above blends into it — no divider),
+            // still draggable.
+            <div className="drag-region min-w-0 flex-1 border-b border-line bg-surface-raised" />
+          ) : (
+            <TabBar
+              tabs={active.session.tabs}
+              activeTabId={active.session.activeTabId}
+              onSelect={selectTab}
+              onClose={handleCloseTab}
+              onPinTab={pinTab}
+              onReorderTab={reorderTab}
+            />
+          )}
         </div>
       </div>
 
@@ -232,7 +276,9 @@ export function WorkspaceScreen({
           aria-label="Sidebar"
         >
           {SIDEBAR_GROUPS.map(({ id, label, icon: Icon }) => {
-            const active = openGroup === id
+            // Dark while the settings page shows, even if this panel is the
+            // open one — it is collapsed for the page.
+            const active = openGroup === id && !settingsOpen
             return (
               <button
                 key={id}
@@ -262,9 +308,14 @@ export function WorkspaceScreen({
             />
             <button
               type="button"
-              className="no-drag flex h-9 w-9 items-center justify-center rounded-lg text-ink-soft transition-colors hover:bg-accent-soft hover:text-accent"
-              onClick={onOpenSettings}
               title="Settings"
+              aria-pressed={settingsOpen}
+              onClick={() => setSettingsOpen((open) => !open)}
+              className={`no-drag flex h-9 w-9 items-center justify-center rounded-lg transition-colors ${
+                settingsOpen
+                  ? 'bg-accent-soft text-accent'
+                  : 'text-ink-soft hover:bg-accent-soft hover:text-accent'
+              }`}
             >
               <SettingsIcon className="h-5 w-5" />
             </button>
@@ -316,8 +367,8 @@ export function WorkspaceScreen({
               <FileTree
                 tree={active.tree}
                 activeRelPath={activeTab?.relPath ?? null}
-                onOpenFile={openFile}
-                onPinFile={pinFile}
+                onOpenFile={openFileFromTree}
+                onPinFile={pinFileFromTree}
               />
             </div>
             <div className="border-t border-line px-3 py-2">
@@ -348,12 +399,15 @@ export function WorkspaceScreen({
         <div className="flex min-w-0 flex-1 flex-col">
           <main
             className={
-              activeTab && (isPdfFile(activeTab.relPath) || isMarkdownFile(activeTab.relPath))
+              settingsOpen ||
+              (activeTab && (isPdfFile(activeTab.relPath) || isMarkdownFile(activeTab.relPath)))
                 ? 'selectable min-h-0 flex-1'
                 : 'selectable min-h-0 flex-1 overflow-auto p-8'
             }
           >
-            {activeTab && isPdfFile(activeTab.relPath) ? (
+            {settingsOpen ? (
+              <SettingsScreen />
+            ) : activeTab && isPdfFile(activeTab.relPath) ? (
               <PdfViewer
                 vaultId={active.vault.id}
                 relPath={activeTab.relPath}

@@ -86,10 +86,14 @@ export function VaultSwitcher({
       {open && position && (
         <>
           {/* Captures every click while open — `no-drag`, or the stretch over
-              a drag region (the rail) would drag the window. */}
+              a drag region (the rail) would drag the window. Note that
+              `-webkit-app-region` is inherited: the popover below must opt out
+              too — it comes after this backdrop in DOM order, and Chromium
+              applies the regions in that order, so it would otherwise re-add
+              `drag` over its own area and its buttons would be dead. */}
           <div className="no-drag fixed inset-0 z-40" onClick={() => setOpen(false)} />
           <div
-            className="fixed z-50 w-72 rounded-xl border border-line bg-surface p-1 shadow-xl"
+            className="no-drag fixed z-50 w-72 rounded-xl border border-line bg-surface p-1 shadow-xl"
             style={{ left: position.left, bottom: position.bottom }}
           >
             {vaults.map((vault) => (

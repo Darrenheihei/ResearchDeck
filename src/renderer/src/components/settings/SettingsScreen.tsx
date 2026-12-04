@@ -2,8 +2,7 @@ import { useState } from 'react'
 import type { ComponentType } from 'react'
 import type { Theme } from '@shared/types'
 import { useVault } from '../../state/VaultContext'
-import { btnIcon } from '../../lib/ui'
-import { ChevronLeftIcon, MoonIcon, PaletteIcon, SunIcon } from '../icons'
+import { MoonIcon, PaletteIcon, SunIcon } from '../icons'
 
 type IconComponent = ComponentType<{ className?: string }>
 
@@ -23,59 +22,46 @@ const THEME_OPTIONS: { id: Theme; label: string; icon: IconComponent }[] = [
   { id: 'dark', label: 'Dark', icon: MoonIcon }
 ]
 
-interface SettingsScreenProps {
-  onBack(): void
-}
-
-export function SettingsScreen({ onBack }: SettingsScreenProps): React.JSX.Element {
+/**
+ * The settings page's content: categories on the left, the selected one's
+ * details on the right. It fills whatever shows it — the workspace's main area
+ * (the sidebar and the tabs stay, so leaving is a click away) or, before a
+ * vault is open, a modal.
+ */
+export function SettingsScreen(): React.JSX.Element {
   const { theme, setTheme } = useVault()
   const [section, setSection] = useState<SettingsSection>(SECTIONS[0].id)
-  const isMac = window.electron.process.platform === 'darwin'
 
   return (
-    <div className="flex h-screen flex-col bg-surface text-ink">
-      {/* Title bar: empty on the left for the macOS window controls. */}
-      <header
-        className={`drag-region flex h-9 shrink-0 items-center gap-1 border-b border-line bg-surface-raised pr-3 ${
-          isMac ? 'pl-24' : 'pl-2'
-        }`}
+    <div className="flex h-full min-h-0">
+      <nav
+        className="w-56 shrink-0 overflow-auto border-r border-line bg-surface-raised p-2"
+        aria-label="Settings sections"
       >
-        <button type="button" className={`${btnIcon} no-drag`} onClick={onBack} title="Back">
-          <ChevronLeftIcon className="h-4 w-4" />
-        </button>
-        <h1 className="text-sm font-semibold">Settings</h1>
-      </header>
+        {SECTIONS.map(({ id, label, icon: Icon }) => {
+          const active = id === section
+          return (
+            <button
+              key={id}
+              type="button"
+              onClick={() => setSection(id)}
+              aria-current={active ? 'page' : undefined}
+              className={`flex w-full items-center gap-2.5 rounded-lg px-3 py-2 text-sm transition-colors ${
+                active
+                  ? 'bg-accent-soft font-medium text-accent'
+                  : 'text-ink-soft hover:bg-surface hover:text-ink'
+              }`}
+            >
+              <Icon className="h-4 w-4 shrink-0" />
+              {label}
+            </button>
+          )
+        })}
+      </nav>
 
-      <div className="selectable flex min-h-0 flex-1">
-        <nav
-          className="w-56 shrink-0 border-r border-line bg-surface-raised p-2"
-          aria-label="Settings sections"
-        >
-          {SECTIONS.map(({ id, label, icon: Icon }) => {
-            const active = id === section
-            return (
-              <button
-                key={id}
-                type="button"
-                onClick={() => setSection(id)}
-                aria-current={active ? 'page' : undefined}
-                className={`flex w-full items-center gap-2.5 rounded-lg px-3 py-2 text-sm transition-colors ${
-                  active
-                    ? 'bg-accent-soft font-medium text-accent'
-                    : 'text-ink-soft hover:bg-surface hover:text-ink'
-                }`}
-              >
-                <Icon className="h-4 w-4 shrink-0" />
-                {label}
-              </button>
-            )
-          })}
-        </nav>
-
-        <main className="min-w-0 flex-1 overflow-auto p-8">
-          {section === 'appearance' && <AppearancePanel theme={theme} onTheme={setTheme} />}
-        </main>
-      </div>
+      <main className="min-w-0 flex-1 overflow-auto p-8">
+        {section === 'appearance' && <AppearancePanel theme={theme} onTheme={setTheme} />}
+      </main>
     </div>
   )
 }
