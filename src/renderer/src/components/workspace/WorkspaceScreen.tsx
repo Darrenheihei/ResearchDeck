@@ -1,7 +1,9 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
+import type { ComponentType } from 'react'
 import type { VaultNode } from '@shared/types'
 import { useVault } from '../../state/VaultContext'
-import { baseName, btnIcon, humanSize, isMarkdownFile, isPdfFile } from '../../lib/ui'
+import { baseName, humanSize, isMarkdownFile, isPdfFile } from '../../lib/ui'
+import { forgetScroll, pruneScrollMemory } from '../../lib/scrollMemory'
 import { TabBar } from './TabBar'
 import { FileTree } from './FileTree'
 import { MarkdownViewer } from './MarkdownViewer'
@@ -15,10 +17,41 @@ interface WorkspaceScreenProps {
   onOpenSettings(): void
 }
 
+/** Panels the sidebar rail can open to its right. A new group is one entry
+ * here plus its panel below; `null` means the rail is alone on screen. */
+type SidebarGroup = 'files'
+
+interface SidebarGroupDef {
+  id: SidebarGroup
+  label: string
+  icon: ComponentType<{ className?: string }>
+}
+
+const SIDEBAR_GROUPS: SidebarGroupDef[] = [{ id: 'files', label: 'File tree', icon: FolderIcon }]
+
 const SIDEBAR_MIN = 180
 const SIDEBAR_MAX = 520
 const SIDEBAR_DEFAULT = 288
-const SIDEBAR_RAIL = 44
+/** The rail's width (`w-11` in the JSX); the title-bar region starts with it. */
+const RAIL_WIDTH = 44
+/** Title-bar space right of the rail while no panel is open: the macOS
+ * window controls (x 16–68 with hiddenInset) reach past the 44px rail, and
+ * the tab strip must not start under them. */
+const TITLE_SLACK_MAC = 36
+const GROUP_KEY = 'rd-sidebar-group'
+const LEGACY_COLLAPSED_KEY = 'rd-sidebar-collapsed'
+
+function isSidebarGroup(value: string): value is SidebarGroup {
+  return SIDEBAR_GROUPS.some((group) => group.id === value)
+}
+
+function readOpenGroup(): SidebarGroup | null {
+  const stored = localStorage.getItem(GROUP_KEY)
+  if (stored !== null) return stored === 'none' || !isSidebarGroup(stored) ? null : stored
+  // First launch since the rail replaced the collapsing sidebar: carry over
+  // whether the sidebar was hidden.
+  return localStorage.getItem(LEGACY_COLLAPSED_KEY) === '1' ? null : 'files'
+}
 
 function findNode(node: VaultNode, relPath: string): VaultNode | null {
   if (node.path === relPath) return node
@@ -46,9 +79,13 @@ export function WorkspaceScreen({
     refreshTree,
     setBanner
   } = useVault()
-  const [sidebarCollapsed, setSidebarCollapsed] = useState<boolean>(
-    () => localStorage.getItem('rd-sidebar-collapsed') === '1'
-  )
+  const isMac = window.electron.process.platform === 'darwin'
+  const [openGroup, setOpenGroup] = useState<SidebarGroup | null>(readOpenGroup)
+  // Storage mirrors the state (also completes the legacy-key migration).
+  useEffect(() => {
+    localStorage.setItem(GROUP_KEY, openGroup ?? 'none')
+    localStorage.removeItem(LEGACY_COLLAPSED_KEY)
+  }, [openGroup])
   const [sidebarWidth, setSidebarWidth] = useState<number>(() => {
     const stored = Number(localStorage.getItem('rd-sidebar-width'))
     return Number.isFinite(stored) && stored >= SIDEBAR_MIN && stored <= SIDEBAR_MAX
@@ -58,14 +95,16 @@ export function WorkspaceScreen({
   const resizeDrag = useRef<{ startX: number; startWidth: number } | null>(null)
   const [isResizing, setIsResizing] = useState(false)
 
-  const collapseSidebar = (): void => {
-    setSidebarCollapsed(true)
-    localStorage.setItem('rd-sidebar-collapsed', '1')
+  const filesOpen = openGroup === 'files'
+  const titleSlack = isMac ? TITLE_SLACK_MAC : 0
+
+  /** Rail button: open the group's panel, or close it when already showing. */
+  const toggleGroup = (id: SidebarGroup): void => {
+    setOpenGroup(openGroup === id ? null : id)
   }
 
-  const expandSidebar = (): void => {
-    setSidebarCollapsed(false)
-    localStorage.setItem('rd-sidebar-collapsed', '0')
+  const closeSidebar = (): void => {
+    setOpenGroup(null)
   }
 
   const persistWidth = (width: number): void => {
@@ -135,25 +174,48 @@ export function WorkspaceScreen({
     persistWidth(SIDEBAR_DEFAULT)
   }
 
+  // A closed tab forgets its reading position: opening the file again starts
+  // from the top.
+  const handleCloseTab = useCallback(
+    (tabId: string): void => {
+      forgetScroll(tabId)
+      closeTab(tabId)
+    },
+    [closeTab]
+  )
+  // So does a tab that vanished without being closed (a preview tab replaced
+  // by the next previewed file).
+  useEffect(() => {
+    if (active) pruneScrollMemory(new Set(active.session.tabs.map((t) => t.id)))
+  }, [active])
+
   if (!active) return null
   const activeTab = active.session.tabs.find((t) => t.id === active.session.activeTabId) ?? null
   const activeNode = activeTab ? findNode(active.tree.root, activeTab.relPath) : null
 
   return (
     <div className="flex h-screen flex-col bg-surface text-ink">
-      {/* Top bar: empty region (same width as the expanded sidebar, separator
-          on its right) + the tab strip. The whole strip drags the window. */}
+      {/* Title bar. The rail's column and the open panel's column continue to
+          the top edge (the macOS window controls sit on them); the rest is the
+          tab strip. The whole strip drags the window. */}
       <div className="drag-region flex h-9 shrink-0 items-stretch">
+        {/* Top-left region: one whole raised block, left empty for the macOS
+            window controls, that continues the rail's column (and the open
+            panel's) to the top edge — no separator between the two. While the
+            panel is closed it still spans the rail plus the slack that keeps
+            the first tab clear of the window controls. */}
         <div
-          className="drag-region shrink-0 border-b border-r border-line bg-surface-raised"
-          style={{ width: sidebarWidth }}
+          className={`shrink-0 border-b border-r border-line bg-surface-raised motion-reduce:transition-none ${
+            isResizing ? '' : 'transition-[width] duration-200 ease-in-out'
+          }`}
+          style={{ width: RAIL_WIDTH + (filesOpen ? sidebarWidth : titleSlack) }}
         />
         <div className="flex min-w-0 flex-1 items-stretch">
           <TabBar
             tabs={active.session.tabs}
             activeTabId={active.session.activeTabId}
             onSelect={activateTab}
-            onClose={closeTab}
+            onClose={handleCloseTab}
             onPinTab={pinTab}
             onReorderTab={reorderTab}
           />
@@ -161,21 +223,72 @@ export function WorkspaceScreen({
       </div>
 
       <div className="flex min-h-0 flex-1">
+        {/* Rail — always shown. Each button opens a panel to the rail's right;
+            clicking the open one's button again closes it. Being a drag region,
+            every control in here must opt back in with `no-drag` or its clicks
+            are swallowed (they would drag the window instead). */}
+        <nav
+          className="drag-region flex w-11 shrink-0 flex-col items-center gap-1 border-r border-line bg-surface-raised pt-2"
+          aria-label="Sidebar"
+        >
+          {SIDEBAR_GROUPS.map(({ id, label, icon: Icon }) => {
+            const active = openGroup === id
+            return (
+              <button
+                key={id}
+                type="button"
+                title={`${active ? 'Hide' : 'Show'} ${label.toLowerCase()}`}
+                aria-pressed={active}
+                onClick={() => toggleGroup(id)}
+                className={`no-drag flex h-9 w-9 items-center justify-center rounded-lg transition-colors ${
+                  active
+                    ? 'bg-accent-soft text-accent'
+                    : 'text-ink-soft hover:bg-accent-soft hover:text-accent'
+                }`}
+              >
+                <Icon className="h-5 w-5" />
+              </button>
+            )
+          })}
+          <div className="mt-auto flex w-full flex-col items-center gap-1 pb-2">
+            <VaultSwitcher
+              variant="icon"
+              direction="right"
+              vaults={vaults}
+              activeVaultId={active.vault.id}
+              activeName={active.vault.name}
+              onOpenVault={(id) => void openVault(id)}
+              onManage={onManage}
+            />
+            <button
+              type="button"
+              className="no-drag flex h-9 w-9 items-center justify-center rounded-lg text-ink-soft transition-colors hover:bg-accent-soft hover:text-accent"
+              onClick={onOpenSettings}
+              title="Settings"
+            >
+              <SettingsIcon className="h-5 w-5" />
+            </button>
+          </div>
+        </nav>
+
+        {/* File tree panel — opens next to the rail. Fixed-width content so it
+            clips (instead of reflowing) while animating; collapsed, the panel
+            is gone entirely and only the rail remains. */}
         <aside
-          className={`relative flex shrink-0 flex-col overflow-hidden border-r border-line bg-surface-raised motion-reduce:transition-none ${
+          className={`relative flex shrink-0 flex-col overflow-hidden bg-surface-raised motion-reduce:transition-none ${
             isResizing ? '' : 'transition-[width] duration-200 ease-in-out'
           }`}
-          style={{ width: sidebarCollapsed ? SIDEBAR_RAIL : sidebarWidth }}
+          style={{ width: filesOpen ? sidebarWidth : 0 }}
+          inert={!filesOpen}
         >
-          {/* Expanded tree — fixed width so it clips (instead of reflowing) while animating. */}
           <div
-            className={`flex min-h-0 flex-1 flex-col transition-opacity duration-200 ${
-              sidebarCollapsed ? 'pointer-events-none opacity-0' : 'opacity-100'
+            className={`flex min-h-0 flex-1 flex-col border-r border-line transition-opacity duration-200 ${
+              filesOpen ? 'opacity-100' : 'pointer-events-none opacity-0'
             }`}
             style={{ width: sidebarWidth }}
           >
-            {/* Top-left region left empty — reserved for the macOS window
-                controls; also draggable for moving the window. */}
+            {/* Header row — the window area above is reserved for the macOS
+                window controls. */}
             <div className="flex items-center justify-end gap-0.5 px-3 pb-1">
               <button
                 type="button"
@@ -188,7 +301,7 @@ export function WorkspaceScreen({
               <button
                 type="button"
                 className="flex h-8 w-8 cursor-pointer items-center justify-center rounded-md text-ink-soft transition-colors hover:bg-surface-raised hover:text-ink"
-                onClick={collapseSidebar}
+                onClick={closeSidebar}
                 title="Hide file tree"
               >
                 <ChevronLeftIcon className="h-4 w-4" />
@@ -207,64 +320,20 @@ export function WorkspaceScreen({
                 onPinFile={pinFile}
               />
             </div>
-            <div className="flex items-center gap-2 border-t border-line px-3 py-2">
-              <div className="min-w-0 flex-1">
-                <VaultSwitcher
-                  variant="full"
-                  direction="up"
-                  vaults={vaults}
-                  activeVaultId={active.vault.id}
-                  activeName={active.vault.name}
-                  onOpenVault={(id) => void openVault(id)}
-                  onManage={onManage}
-                />
-              </div>
-              <button type="button" className={btnIcon} onClick={onOpenSettings} title="Settings">
-                <SettingsIcon className="h-4 w-4" />
-              </button>
+            <div className="border-t border-line px-3 py-2">
+              <VaultSwitcher
+                variant="full"
+                direction="up"
+                vaults={vaults}
+                activeVaultId={active.vault.id}
+                activeName={active.vault.name}
+                onOpenVault={(id) => void openVault(id)}
+                onManage={onManage}
+              />
             </div>
           </div>
-          {/* Collapsed rail — just the expand control; the settings part
-              collapses away together with the tree. Rendered ONLY while
-              collapsed: its drag-region swallows mouse input along the left
-              edge even when invisible, which would kill clicks/hovers on the
-              tree rows' chevron and icons. Being a drag region, every control
-              in here must opt back in with `no-drag` or its clicks are
-              swallowed (they would drag the window instead). */}
-          {sidebarCollapsed && (
-            <div className="drag-region absolute left-0 top-0 flex h-full w-11 flex-col items-center pt-2">
-              <button
-                type="button"
-                title="Show file tree"
-                onClick={expandSidebar}
-                className="no-drag flex h-9 w-9 items-center justify-center rounded-lg text-ink-soft transition-colors hover:bg-accent-soft hover:text-accent"
-              >
-                <FolderIcon className="h-5 w-5" />
-              </button>
-              <div className="mt-auto flex w-full flex-col items-center gap-1 pb-2">
-                <VaultSwitcher
-                  variant="icon"
-                  direction="right"
-                  vaults={vaults}
-                  activeVaultId={active.vault.id}
-                  activeName={active.vault.name}
-                  onOpenVault={(id) => void openVault(id)}
-                  onManage={onManage}
-                />
-                <button
-                  type="button"
-                  className="no-drag flex h-9 w-9 items-center justify-center rounded-lg text-ink-soft transition-colors hover:bg-accent-soft hover:text-accent"
-                  onClick={onOpenSettings}
-                  title="Settings"
-                >
-                  <SettingsIcon className="h-5 w-5" />
-                </button>
-              </div>
-            </div>
-          )}
-          {/* Invisible resize boundary — overlays the sidebar's right edge so the
-              tab bar sits flush against the sidebar (no spacer gap). */}
-          {!sidebarCollapsed && (
+          {/* Invisible resize boundary — overlays the panel's right edge. */}
+          {filesOpen && (
             <div
               className="absolute right-0 top-0 z-10 h-full w-1.5 cursor-col-resize"
               onPointerDown={startResize}
@@ -288,12 +357,17 @@ export function WorkspaceScreen({
               <PdfViewer
                 vaultId={active.vault.id}
                 relPath={activeTab.relPath}
+                tabId={activeTab.id}
                 page={activeTab.page}
                 search={activeTab.search}
                 len={activeTab.len}
               />
             ) : activeTab && isMarkdownFile(activeTab.relPath) ? (
-              <MarkdownViewer vaultId={active.vault.id} relPath={activeTab.relPath} />
+              <MarkdownViewer
+                vaultId={active.vault.id}
+                relPath={activeTab.relPath}
+                tabId={activeTab.id}
+              />
             ) : activeTab ? (
               <div className="mx-auto max-w-xl rounded-xl border border-line bg-surface-raised p-6">
                 <div className="flex items-center gap-3">

@@ -25,6 +25,7 @@ import {
 import { openCitation } from './markdown/CitationInline'
 import { decodeCitationHtml } from '@shared/citation'
 import { BlockSideMenu } from './markdown/SideMenuOffset'
+import { useScrollMemory } from './useScrollMemory'
 import { EditorFormattingToolbar } from './markdown/FormattingToolbar'
 import {
   handleInlineMathInput,
@@ -60,6 +61,9 @@ import { PdfPreviewPopover } from './PdfPreviewPopover'
 interface MarkdownViewerProps {
   vaultId: string
   relPath: string
+  /** The tab showing this note, for remembering its reading position across
+   * tab switches (see `useScrollMemory`). */
+  tabId?: string
 }
 
 interface LoadState {
@@ -1760,8 +1764,15 @@ function Properties({
  * back to the file (e.g. the Q&A checkbox): this viewer registers a host
  * context (`markdown/host.ts`) and refreshes when they ask for it.
  */
-export function MarkdownViewer({ vaultId, relPath }: MarkdownViewerProps): React.JSX.Element {
+export function MarkdownViewer({
+  vaultId,
+  relPath,
+  tabId
+}: MarkdownViewerProps): React.JSX.Element {
   const { openFile } = useVault()
+  // Reading position across tab switches: saved on scroll, restored once the
+  // note's scroll container (re)mounts and its content has laid out.
+  const { scrollerRef, onScroll } = useScrollMemory(tabId)
   const [state, setState] = useState<LoadState | null>(null)
   const [version, setVersion] = useState(0)
   const reload = useCallback((): void => setVersion((v) => v + 1), [])
@@ -1887,7 +1898,7 @@ export function MarkdownViewer({ vaultId, relPath }: MarkdownViewerProps): React
   }
 
   return (
-    <div className="h-full overflow-auto">
+    <div ref={scrollerRef} className="h-full overflow-auto" onScroll={onScroll}>
       <div className="mx-auto max-w-3xl px-8 py-10">
         <article className="md-body">
           {Object.keys(current.frontmatter).length > 0 && (
