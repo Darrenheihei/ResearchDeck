@@ -1,4 +1,5 @@
 import type { Result, Theme, VaultErrorCode, VaultSession } from '@shared/types'
+import { parseFrontmatter } from '../components/workspace/markdown/frontmatter'
 
 export class VaultApiError extends Error {
   constructor(
@@ -33,5 +34,50 @@ export const vaultClient = {
   pickDirectory: () => window.api.dialog.pickDirectory(),
   getSettings: () => unwrap(window.api.app.getSettings()),
   setTheme: (theme: Theme) => unwrap(window.api.app.setTheme({ theme })),
-  getDefaultVaultParent: () => unwrap(window.api.app.getDefaultVaultParent())
+  getDefaultVaultParent: () => unwrap(window.api.app.getDefaultVaultParent()),
+  readClipboard: () => unwrap(window.api.app.readClipboard())
+}
+
+/**
+ * A markdown note's body — everything after its frontmatter block — or null
+ * when the file cannot be read.
+ */
+export async function readMarkdownBody(vaultId: string, relPath: string): Promise<string | null> {
+  const res = await window.api.vault.readFile({ id: vaultId, relPath })
+  if (!res.ok) return null
+  return parseFrontmatter(new TextDecoder('utf-8').decode(res.data)).body
+}
+
+/**
+ * Rewrite a markdown note's body, keeping its frontmatter block (re-read from
+ * the file, so the caller never has to carry it). Resolves to false when the
+ * file cannot be read or written.
+ */
+export async function updateBody(
+  vaultId: string,
+  relPath: string,
+  newBody: string
+): Promise<boolean> {
+  const res = await window.api.vault.readFile({ id: vaultId, relPath })
+  if (!res.ok) return false
+  const lines = new TextDecoder('utf-8').decode(res.data).split('\n')
+  let front: string[] = []
+  if (lines[0]?.trim() === '---') {
+    let close = -1
+    for (let i = 1; i < lines.length; i++) {
+      if (lines[i].trim() === '---') {
+        close = i
+        break
+      }
+    }
+    if (close === -1) return false
+    front = lines.slice(0, close + 1)
+  }
+  const out = [...front, ...newBody.split('\n')].join('\n')
+  const write = await window.api.vault.writeFile({
+    id: vaultId,
+    relPath,
+    data: new TextEncoder().encode(out)
+  })
+  return write.ok
 }

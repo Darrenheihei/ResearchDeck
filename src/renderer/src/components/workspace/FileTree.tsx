@@ -32,6 +32,8 @@ interface NodeRowProps {
   onResearchFolderClick(node: VaultNode): void
   suppressTooltip: boolean
   onDragToggle(dragging: boolean): void
+  /** Right-click on a markdown file: its native context menu at the pointer. */
+  onFileContextMenu(e: React.MouseEvent, node: VaultNode): void
 }
 
 function NodeRow({
@@ -47,7 +49,8 @@ function NodeRow({
   onHoverLeave,
   onResearchFolderClick,
   suppressTooltip,
-  onDragToggle
+  onDragToggle,
+  onFileContextMenu
 }: NodeRowProps): React.JSX.Element {
   const isDir = node.kind === 'directory'
   const isOpen = isDir && expanded.has(node.path)
@@ -119,6 +122,7 @@ function NodeRow({
                   onResearchFolderClick={onResearchFolderClick}
                   suppressTooltip={suppressTooltip}
                   onDragToggle={onDragToggle}
+                  onFileContextMenu={onFileContextMenu}
                 />
               ))}
             </div>
@@ -146,6 +150,15 @@ function NodeRow({
         onOpenFile(node.path)
       }}
       onDoubleClick={() => onPinFile(node.path)}
+      onContextMenu={(e) => {
+        // Markdown files have a context menu ("Paste as citation"); everything
+        // else keeps the default.
+        if (!isMd) return
+        e.preventDefault()
+        e.stopPropagation()
+        onHoverLeave()
+        onFileContextMenu(e, node)
+      }}
       onMouseEnter={(e) => {
         if (!suppressTooltip) onHoverFile(node, e.currentTarget.getBoundingClientRect())
       }}
@@ -297,6 +310,13 @@ export function FileTree({
     [expanded, researchPaths, onOpenFile]
   )
 
+  // File context menu: the native menu at the pointer (main process). Its
+  // "Paste as citation" choice is handled by the workspace (WorkspaceScreen),
+  // which also handles the open editor's menu.
+  const openMenu = useCallback((_e: React.MouseEvent, node: VaultNode): void => {
+    void window.api.app.showFileMenu({ relPath: node.path })
+  }, [])
+
   if (children.length === 0) {
     return <p className="px-3 py-4 text-xs text-ink-soft">This folder is empty.</p>
   }
@@ -329,6 +349,7 @@ export function FileTree({
               setDragging(d)
               if (d) hideTooltip()
             }}
+            onFileContextMenu={openMenu}
           />
         ))}
       </div>

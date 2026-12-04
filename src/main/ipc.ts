@@ -1,8 +1,10 @@
 import { promises as fsp } from 'node:fs'
 import { homedir } from 'node:os'
-import { relative, resolve, sep } from 'node:path'
-import { dialog, ipcMain, shell } from 'electron'
-import type { AppSettings, Result, VaultErrorCode } from '@shared/types'
+import { basename, extname, relative, resolve, sep } from 'node:path'
+import { dialog, ipcMain, shell, clipboard, ClipboardItem, BrowserWindow, Menu } from 'electron'
+import { ATTACHMENTS_DIR } from '@shared/types'
+import type { AppSettings, PdfCitationPayload, Result, VaultErrorCode } from '@shared/types'
+import { encodeCitationHtml, sanitizeCitationPayload } from '@shared/citation'
 import { isTheme, readSettings, writeSettings } from './storage/appSettings'
 import { isValidRelPath } from './storage/sessionStore'
 import {
@@ -29,6 +31,52 @@ function fail(code: VaultErrorCode, message: string): Result<never> {
   return { ok: false, error: { code, message } }
 }
 
+/**
+ * The PDF viewer's current text selection, when it can be cited — set by the
+ * renderer on every selection change (cleared with `null`). Read by the
+ * window's context menu (index.ts) to offer "Copy as citation".
+ */
+let pdfCitation: PdfCitationPayload | null = null
+
+export function getPdfCitation(): PdfCitationPayload | null {
+  return pdfCitation
+}
+
+/** The note whose editor is open: the window's text context menu offers "Paste
+ * as citation" (at the caret) while one is set (see index.ts). */
+let citationPasteTarget: string | null = null
+
+export function getCitationPasteTarget(): string | null {
+  return citationPasteTarget
+}
+
+/** "Copy as citation": the citation as HTML on the clipboard (the payload in a
+ * marker span, decoded by the note editor's paste handler) with the passage as
+ * plain text for any other paste target. */
+export function copyPdfCitationToClipboard(): void {
+  if (pdfCitation === null) return
+  void clipboard.write([
+    new ClipboardItem({
+      'text/plain': pdfCitation.quote,
+      'text/html': encodeCitationHtml(pdfCitation)
+    })
+  ])
+}
+
+/** The text of flavor `mime` among the clipboard items read, or '' when the
+ * clipboard does not carry it. */
+async function clipboardFlavor(items: Electron.ClipboardItem[], mime: string): Promise<string> {
+  const item = items.find((candidate) => candidate.types.includes(mime))
+  if (item === undefined) return ''
+  try {
+    const data = await item.getType(mime)
+    // Only the bookmark flavor resolves to something other than a Blob.
+    return data instanceof Blob ? await data.text() : ''
+  } catch {
+    return ''
+  }
+}
+
 async function wrap<T>(fn: () => Promise<T>): Promise<Result<T>> {
   try {
     return ok(await fn())
@@ -53,6 +101,19 @@ function asString(record: Record<string, unknown>, key: string): string {
     throw new VaultOpError('INVALID_INPUT', `Missing or invalid "${key}" in request.`)
   }
   return value
+}
+
+/** A file name usable as a vault path segment (see `isValidRelPath`): the base
+ * name only, without control characters or a leading dot, the stem capped at
+ * 100 characters; `file` when nothing is left. The extension is kept. */
+function attachmentFileName(name: string): string {
+  // The base name, without control characters (a newline in a file name) or slashes.
+  const base = [...basename(name.replace(/\\/g, '/'))]
+    .filter((ch) => (ch.codePointAt(0) ?? 0) > 31 && ch !== '/')
+    .join('')
+  const ext = extname(base).replace(/\.+$/, '')
+  const stem = basename(base, ext).replace(/^\.+/, '').replace(/\.+$/, '').trim().slice(0, 100)
+  return `${stem === '' ? 'file' : stem}${ext}`
 }
 
 export function registerIpcHandlers(): void {
@@ -101,11 +162,53 @@ export function registerIpcHandlers(): void {
     })
   )
 
-  // Resolve a `PDF` frontmatter reference. A file that exists inside the
+  // Store a file the editor embeds in a note (an image or a video dropped in,
+  // picked or pasted) under the vault's attachments folder, so the note
+  // references it by a relative path. A file from the computer is copied from
+  // its path; pasted data is written. A clash with an existing file gets a
+  // `-2`, `-3`… suffix rather than an overwrite. Returns the relative path.
+  ipcMain.handle('vault:importFile', (_event, payload) =>
+    wrap(async () => {
+      const record = asRecord(payload)
+      const id = asString(record, 'id')
+      const absPath = typeof record.absPath === 'string' ? record.absPath : undefined
+      const data = record.data
+      if (absPath === undefined && !(data instanceof Uint8Array)) {
+        throw new VaultOpError('INVALID_INPUT', 'Missing or invalid "data" in request.')
+      }
+      const registry = await readRegistry()
+      const vault = registry.vaults.find((v) => v.id === id)
+      if (!vault) throw new VaultOpError('NOT_REGISTERED', 'Vault not found.')
+      const safe = attachmentFileName(asString(record, 'name'))
+      const root = resolve(vault.path)
+      await fsp.mkdir(resolve(root, ATTACHMENTS_DIR), { recursive: true })
+      const ext = extname(safe)
+      const stem = basename(safe, ext)
+      let relPath = `${ATTACHMENTS_DIR}/${safe}`
+      for (let n = 2; ; n += 1) {
+        const taken = await fsp
+          .access(resolve(root, relPath))
+          .then(() => true)
+          .catch(() => false)
+        if (!taken) break
+        relPath = `${ATTACHMENTS_DIR}/${stem}-${n}${ext}`
+      }
+      const target = resolve(root, relPath)
+      if (absPath !== undefined) await fsp.copyFile(absPath, target)
+      else await fsp.writeFile(target, data as Uint8Array)
+      return { relPath }
+    })
+  )
+
+  // Resolve a `PDF` frontmatter reference. A PDF that exists inside the
   // vault folder maps to { kind: 'vault' } — regardless of whether the
   // stored reference was written as a vault-relative or an absolute/~ path.
   // An existing path outside the vault maps to { kind: 'external' };
-  // otherwise { kind: 'missing' }.
+  // otherwise { kind: 'missing' }. An existing file that is not a PDF maps
+  // to { kind: 'not-pdf' } (with `relPath` inside the vault, `absPath`
+  // outside) — it can be opened or revealed, but not previewed. A URI (a web
+  // page, `mailto:`, …) maps to { kind: 'url' } without touching the file
+  // system — it is never resolved against the vault folder.
   ipcMain.handle('vault:resolvePdfRef', (_event, payload) =>
     wrap(async () => {
       const record = asRecord(payload)
@@ -114,6 +217,11 @@ export function registerIpcHandlers(): void {
       const registry = await readRegistry()
       const vault = registry.vaults.find((v) => v.id === id)
       if (!vault) throw new VaultOpError('NOT_REGISTERED', 'Vault not found.')
+      // A single letter before the colon is a Windows drive, not a scheme; a
+      // protocol-relative `//host/…` link is a web page.
+      if (/^(?![a-zA-Z]:)[a-zA-Z][a-zA-Z0-9+.-]*:/.test(ref) || ref.startsWith('//')) {
+        return { kind: 'url', url: ref.startsWith('//') ? `https:${ref}` : ref }
+      }
       const root = resolve(vault.path)
       const looksAbsolute = /^([a-zA-Z]:[\\/]|~|\/)/.test(ref)
       let candidate: string
@@ -132,12 +240,15 @@ export function registerIpcHandlers(): void {
       }
       // Explicit containment check: does the existing file live inside the
       // vault folder? (Not merely whether the path string looked absolute.)
+      const isPdf = candidate.toLowerCase().endsWith('.pdf')
       if (isFile && candidate.startsWith(root + sep)) {
         const relPath = relative(root, candidate).split(sep).join('/')
-        return { kind: 'vault', relPath }
+        return isPdf ? { kind: 'vault', relPath } : { kind: 'not-pdf', relPath }
       }
       if (!isFile) return { kind: 'missing' }
-      return { kind: 'external', absPath: candidate }
+      return isPdf
+        ? { kind: 'external', absPath: candidate }
+        : { kind: 'not-pdf', absPath: candidate }
     })
   )
 
@@ -171,6 +282,53 @@ export function registerIpcHandlers(): void {
         throw new VaultOpError('INVALID_INPUT', 'Only http(s) URLs can be opened.')
       }
       await shell.openExternal(url)
+      return null
+    })
+  )
+
+  // The PDF viewer reports its text selection so the native context menu can
+  // offer "Copy as citation" (see getPdfCitation / copyPdfCitationToClipboard).
+  ipcMain.handle('app:setPdfCitation', (_event, payload) =>
+    wrap(async () => {
+      pdfCitation = payload === null ? null : sanitizeCitationPayload(payload)
+      return null
+    })
+  )
+
+  ipcMain.handle('app:setCitationPasteTarget', (_event, payload) =>
+    wrap(async () => {
+      citationPasteTarget = payload === null ? null : asString(asRecord(payload), 'relPath')
+      return null
+    })
+  )
+
+  // The clipboard's text flavors for the file tree's "Paste as citation": the
+  // renderer's async clipboard API is permission-gated and focused-document
+  // only, while Electron's clipboard reads the same flavors deterministically.
+  ipcMain.handle('app:readClipboard', () =>
+    wrap(async () => {
+      const items = await clipboard.read()
+      return { html: await clipboardFlavor(items, 'text/html'), text: await clipboard.readText() }
+    })
+  )
+
+  // The file tree's context menu on a markdown file, as a native menu at the
+  // pointer (the renderer's contextmenu handler suppresses the default one).
+  // "Paste as citation" is done in the renderer — it owns the note editors and
+  // the reference logic — so the choice is sent back to it.
+  ipcMain.handle('app:showFileMenu', (event, payload) =>
+    wrap(async () => {
+      const relPath = asString(asRecord(payload), 'relPath')
+      if (!isValidRelPath(relPath)) {
+        throw new VaultOpError('INVALID_INPUT', 'Invalid vault file path.')
+      }
+      const window = BrowserWindow.fromWebContents(event.sender)
+      Menu.buildFromTemplate([
+        {
+          label: 'Paste as citation',
+          click: () => event.sender.send('app:pasteCitation', { relPath, atCaret: false })
+        }
+      ]).popup({ window: window ?? undefined })
       return null
     })
   )

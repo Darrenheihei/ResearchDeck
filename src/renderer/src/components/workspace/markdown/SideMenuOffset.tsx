@@ -16,8 +16,13 @@ import { SideMenuController } from '@blocknote/react'
 
 /** Structural slice of Floating UI's `MiddlewareState` this middleware reads. */
 interface OffsetState {
+  /** The position computed so far (`left-start`: the menu's top at the block's top). */
+  x: number
+  y: number
   elements: {
-    reference: unknown
+    /** BlockNote places the menu with a virtual element whose `contextElement`
+     * is the block's outer element (see GenericPopover). */
+    reference: Element | { contextElement?: Element | null }
     floating: HTMLElement | null
   }
 }
@@ -31,36 +36,51 @@ function blockNoteOffset(content: Element, type: string): number {
   return 0
 }
 
+/** A heading's shift: the block's top padding plus half the difference
+ * between its first line's height and the menu's height, so the handle
+ * centers on that line at any heading scale. */
+function headingOffset(content: Element, menuHeight: number): number {
+  const style = window.getComputedStyle(content)
+  const inline = content.querySelector('.bn-inline-content')
+  const fontSize = parseFloat(style.fontSize) || 16
+  const specified = parseFloat(window.getComputedStyle(inline ?? content).lineHeight)
+  // A computed line height is in px; "normal" (NaN) falls back to the
+  // font size × 1.5, and a unitless value (smaller than the font) is
+  // treated as the multiplier it is.
+  const line = Number.isNaN(specified)
+    ? fontSize * 1.5
+    : specified < fontSize
+      ? specified * fontSize
+      : specified
+  return parseFloat(style.paddingTop) + Math.max(0, (line - menuHeight) / 2)
+}
+
+/**
+ * The side menu's cross-axis offset, as a Floating UI middleware.
+ *
+ * A middleware hands back a POSITION, not a shift (`computePosition` does
+ * `y = nextY ?? y`; Floating UI's `offset` returns `y + delta`), so the shift
+ * is added to the incoming `y` here. Returning the shift alone would pin the
+ * menu to the top of the page.
+ */
 export const sideMenuOffsetMiddleware = {
   name: 'sideMenuOffset',
-  fn: ({ elements }: OffsetState): { y: number } => {
-    const reference = elements.reference
-    const menuHeight = elements.floating?.offsetHeight ?? 30
-    if (reference instanceof Element) {
-      const content = reference.matches('.bn-block-content')
-        ? reference
-        : reference.querySelector('.bn-block-content')
-      if (content !== null) {
-        const type = content.getAttribute('data-content-type') ?? ''
-        if (type === 'heading') {
-          const style = window.getComputedStyle(content)
-          const inline = content.querySelector('.bn-inline-content')
-          const fontSize = parseFloat(style.fontSize) || 16
-          const specified = parseFloat(window.getComputedStyle(inline ?? content).lineHeight)
-          // A computed line height is in px; "normal" (NaN) falls back to the
-          // font size × 1.5, and a unitless value (smaller than the font) is
-          // treated as the multiplier it is.
-          const line = Number.isNaN(specified)
-            ? fontSize * 1.5
-            : specified < fontSize
-              ? specified * fontSize
-              : specified
-          return { y: parseFloat(style.paddingTop) + Math.max(0, (line - menuHeight) / 2) }
-        }
-        return { y: blockNoteOffset(content, type) }
-      }
-    }
-    return { y: 0 }
+  fn: ({ x, y, elements }: OffsetState): { x: number; y: number } => {
+    const block =
+      elements.reference instanceof Element ? elements.reference : elements.reference.contextElement
+    const content =
+      block === undefined || block === null
+        ? null
+        : block.matches('.bn-block-content')
+          ? block
+          : block.querySelector('.bn-block-content')
+    if (content === null) return { x, y }
+    const type = content.getAttribute('data-content-type') ?? ''
+    const shift =
+      type === 'heading'
+        ? headingOffset(content, elements.floating?.offsetHeight ?? 30)
+        : blockNoteOffset(content, type)
+    return { x, y: y + shift }
   }
 }
 

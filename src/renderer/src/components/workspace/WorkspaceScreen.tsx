@@ -1,4 +1,4 @@
-import { useRef, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import type { VaultNode } from '@shared/types'
 import { useVault } from '../../state/VaultContext'
 import { baseName, btnIcon, humanSize, isMarkdownFile, isPdfFile } from '../../lib/ui'
@@ -7,6 +7,7 @@ import { FileTree } from './FileTree'
 import { MarkdownViewer } from './MarkdownViewer'
 import { PdfViewer } from './PdfViewer'
 import { VaultSwitcher } from './VaultSwitcher'
+import { pasteAsCitation } from './markdown/pasteCitation'
 import { ChevronLeftIcon, FileIcon, FolderIcon, MoonIcon, RefreshIcon, SunIcon } from '../icons'
 
 interface WorkspaceScreenProps {
@@ -40,7 +41,8 @@ export function WorkspaceScreen({ onManage }: WorkspaceScreenProps): React.JSX.E
     reorderTab,
     closeTab,
     activateTab,
-    refreshTree
+    refreshTree,
+    setBanner
   } = useVault()
   const [sidebarCollapsed, setSidebarCollapsed] = useState<boolean>(
     () => localStorage.getItem('rd-sidebar-collapsed') === '1'
@@ -67,6 +69,40 @@ export function WorkspaceScreen({ onManage }: WorkspaceScreenProps): React.JSX.E
   const persistWidth = (width: number): void => {
     localStorage.setItem('rd-sidebar-width', String(width))
   }
+
+  // "Paste as citation" chosen from a native context menu: in the open note's
+  // editor it goes at the caret (the right-click set it); from the file tree
+  // it is appended to the note's end, which is then opened to show it.
+  const pasteCitation = useCallback(
+    async (relPath: string, atCaret: boolean): Promise<void> => {
+      if (active === null) return
+      const result = await pasteAsCitation(active.vault.id, relPath, atCaret)
+      if (result === 'pasted') {
+        if (!atCaret) openFile(relPath, true)
+      } else if (result === 'empty') {
+        setBanner({
+          kind: 'info',
+          text: 'Nothing to paste as a citation — copy a passage with "Copy as citation", a link or some text first.'
+        })
+      } else {
+        setBanner({ kind: 'error', text: 'Could not paste the citation into this note.' })
+      }
+    },
+    [active, openFile, setBanner]
+  )
+  // Subscribed once for the whole workspace; the latest handler is read
+  // through a ref, so context callbacks changing identity never resubscribe.
+  const pasteRef = useRef(pasteCitation)
+  useEffect(() => {
+    pasteRef.current = pasteCitation
+  }, [pasteCitation])
+  useEffect(
+    () =>
+      window.api.app.onPasteCitation(
+        ({ relPath, atCaret }) => void pasteRef.current(relPath, atCaret)
+      ),
+    []
+  )
 
   const startResize = (e: React.PointerEvent<HTMLDivElement>): void => {
     setIsResizing(true)
@@ -250,7 +286,13 @@ export function WorkspaceScreen({ onManage }: WorkspaceScreenProps): React.JSX.E
             }
           >
             {activeTab && isPdfFile(activeTab.relPath) ? (
-              <PdfViewer vaultId={active.vault.id} relPath={activeTab.relPath} />
+              <PdfViewer
+                vaultId={active.vault.id}
+                relPath={activeTab.relPath}
+                page={activeTab.page}
+                search={activeTab.search}
+                len={activeTab.len}
+              />
             ) : activeTab && isMarkdownFile(activeTab.relPath) ? (
               <MarkdownViewer vaultId={active.vault.id} relPath={activeTab.relPath} />
             ) : activeTab ? (

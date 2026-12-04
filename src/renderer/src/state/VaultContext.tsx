@@ -28,7 +28,7 @@ interface VaultContextValue {
   renameVault(id: string, name: string): Promise<VaultSummary>
   removeVault(id: string, deleteFromDisk: boolean): Promise<null>
   relinkVault(id: string, newPath: string): Promise<VaultSummary>
-  openFile(relPath: string, preview?: boolean): void
+  openFile(relPath: string, preview?: boolean, page?: number, search?: string, len?: number): void
   pinFile(relPath: string): void
   pinTab(tabId: string): void
   reorderTab(draggedId: string, toIndex: number): void
@@ -149,18 +149,33 @@ export function VaultProvider({ children }: { children: ReactNode }): React.JSX.
   )
 
   const openFile = useCallback(
-    (relPath: string, preview = true): void => {
+    (relPath: string, preview = true, page?: number, search?: string, len?: number): void => {
       mutateSession((session) => {
         const existing = session.tabs.find((t) => t.relPath === relPath)
         if (existing) {
           // Already open: activate it. A pinned tab is never downgraded to
-          // preview by clicking; a preview tab stays preview.
-          const tabs = preview
-            ? session.tabs
-            : session.tabs.map((t) => (t.id === existing.id ? { ...t, pinned: true } : t))
+          // preview by clicking; a preview tab stays preview. A page target
+          // (a citation) is stored on the tab — with the passage to highlight
+          // and its length, or none when the target carries no search key —
+          // so the viewer scrolls to it. A target without a length clears a
+          // stale one.
+          const tabs = session.tabs.map((t) =>
+            t.id === existing.id
+              ? {
+                  ...t,
+                  ...(preview ? {} : { pinned: true }),
+                  ...(page === undefined ? {} : { page, search, len })
+                }
+              : t
+          )
           return { ...session, tabs, activeTabId: existing.id }
         }
-        const newTab: SessionTab = { id: uid(), relPath, pinned: !preview }
+        const newTab: SessionTab = {
+          id: uid(),
+          relPath,
+          pinned: !preview,
+          ...(page === undefined ? {} : { page, search, len })
+        }
         // VS Code style: at most one preview tab. Previewing a new file
         // replaces the existing preview tab in place; otherwise the tab is
         // inserted right after the active one.

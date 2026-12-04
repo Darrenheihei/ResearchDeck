@@ -138,8 +138,9 @@ body {
   border-radius: 2px;
 }
 
-/* PDF search matches: overlays painted from DOM-range client rects — exact
-   glyph boxes at the current zoom; re-applied after zoom/rebuild. */
+/* PDF search matches: overlays painted from DOM-range client rects as line
+   strips (words fused across spaces, lines split at their midpoints) — exact
+   at the current zoom; re-applied after zoom/rebuild. */
 .search-highlight {
   position: absolute;
   z-index: 3;
@@ -949,6 +950,441 @@ textarea.md-property-input {
   --bn-bullet-marker: '•' !important;
 }
 
+/* Citation marker: a `[^n]` footnote reference pasted from the PDF viewer,
+   shown as a small superscript that links back to the referenced page. */
+.md-wysiwyg-body .rd-cite {
+  font-size: 0.72em;
+  line-height: 0;
+  vertical-align: super;
+  color: var(--accent);
+  cursor: pointer;
+}
+
+.md-wysiwyg-body .rd-cite:hover {
+  text-decoration: underline;
+}
+
+/* The label of a reference entry — its `[^n]:` shown as `[n]`: a reference
+   number in the accent colour like the inline markers, on the baseline. */
+.md-wysiwyg-body .rd-ref-label {
+  color: var(--accent);
+  font-variant-numeric: tabular-nums;
+}
+
+/* A reference entry flashed briefly after clicking its inline marker jumped
+   to it (a plain-text entry has nothing to open). `focusReferenceEntry` puts
+   the class on the block's outer wrapper and removes it once this has played.
+   On `.bn-block`, since BlockNote's own block animations are disabled with
+   `animation: none !important` on the outer wrapper and the content. */
+.md-wysiwyg-body .bn-block-outer.rd-ref-flash > .bn-block {
+  animation: rd-ref-flash 1.4s ease-out;
+  border-radius: 4px;
+}
+
+@keyframes rd-ref-flash {
+  from {
+    background: var(--accent-soft);
+  }
+  to {
+    background: transparent;
+  }
+}
+
+/* Math block (Notion-style): the rendered equation in the note, centered in
+   KaTeX's fonts; clicking the block opens the LaTeX input in a popup below
+   it (MathBlock.tsx). An empty block shows a placeholder; a source that does
+   not parse yet is shown as plain text until it does.
+   BlockNote's `.bn-block-content` is a flex row, in which the block would
+   shrink to the equation's width with nothing to center in — so the block
+   takes the full line itself. */
+.md-wysiwyg-body .rd-math {
+  position: relative;
+  width: 100%;
+  padding: 2px 8px;
+  border-radius: 6px;
+  text-align: center;
+  cursor: pointer;
+}
+
+.md-wysiwyg-body .rd-math:hover {
+  background: var(--surface-raised);
+}
+
+/* `data-align` (MathBlock.tsx): the placeholder and the raw source follow
+   it, and so does the equation's flex row below. Centered is the default. */
+.md-wysiwyg-body .rd-math[data-align='left'] {
+  text-align: left;
+}
+
+.md-wysiwyg-body .rd-math[data-align='right'] {
+  text-align: right;
+}
+
+.md-wysiwyg-body .rd-math-eqn {
+  font-size: 1.05em;
+}
+
+/* A wide equation scrolls within its line instead of running off the screen.
+   A flex row with `safe center`: centered while it fits, flush with the start
+   once it overflows so the scroll reaches the whole equation (plain
+   `text-align: center` would push the start out of reach). */
+.md-wysiwyg-body .rd-math-eqn .katex-display {
+  margin: 0.6em 0;
+  display: flex;
+  justify-content: safe center;
+  overflow-x: auto;
+  overflow-y: hidden;
+}
+
+.md-wysiwyg-body .rd-math-eqn .katex-display > .katex {
+  flex-shrink: 0;
+}
+
+.md-wysiwyg-body .rd-math[data-align='left'] .rd-math-eqn .katex-display {
+  justify-content: flex-start;
+}
+
+.md-wysiwyg-body .rd-math[data-align='right'] .rd-math-eqn .katex-display {
+  /* `safe`: an over-wide equation starts flush left, so the scroll reaches it all. */
+  justify-content: safe flex-end;
+}
+
+.md-wysiwyg-body .rd-math-placeholder {
+  padding: 0.6em 0;
+  color: var(--ink-soft);
+  font-style: italic;
+  text-align: center;
+}
+
+.md-wysiwyg-body .rd-math-raw {
+  padding: 0.5em 0;
+  color: var(--ink-soft);
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-size: 0.9em;
+  text-align: left;
+  white-space: pre-wrap;
+}
+
+/* The LaTeX input: a popup under the block (positioned in MathBlock.tsx)
+   with a transparent backdrop behind it that closes it on click. */
+.rd-math-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 59;
+}
+
+.rd-math-editor {
+  position: fixed;
+  z-index: 60;
+  display: flex;
+  flex-direction: column;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--surface);
+  box-shadow: 0 8px 24px rgb(0 0 0 / 25%);
+  overflow: hidden;
+}
+
+.rd-math-input {
+  width: 100%;
+  min-height: 64px;
+  max-height: 320px;
+  padding: 10px 12px;
+  border: none;
+  outline: none;
+  resize: none;
+  background: transparent;
+  color: var(--ink);
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-size: 13px;
+  line-height: 1.5;
+}
+
+.rd-math-editor-footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 6px 8px 6px 12px;
+  border-top: 1px solid var(--line);
+  background: var(--surface-raised);
+}
+
+.rd-math-hint {
+  font-size: 12px;
+  color: var(--ink-soft);
+}
+
+/* The footer's right side: the alignment choice of a block equation, then Done. */
+.rd-math-editor-actions {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.rd-math-align {
+  display: flex;
+  gap: 2px;
+}
+
+.rd-math-align-btn {
+  display: inline-flex;
+  padding: 4px;
+  border: none;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--ink-soft);
+  cursor: pointer;
+}
+
+.rd-math-align-btn:hover {
+  background: var(--surface);
+  color: var(--ink);
+}
+
+.rd-math-align-btn.active {
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+
+.rd-math-done {
+  padding: 4px 12px;
+  border: none;
+  border-radius: 6px;
+  background: var(--accent);
+  color: #ffffff;
+  font-size: 12.5px;
+  font-weight: 500;
+  cursor: pointer;
+}
+
+.rd-math-done:hover {
+  background: var(--accent-hover);
+}
+
+/* Inline equation (`$x$`): the rendered equation flows with the text, at the
+   text's size; click opens the same LaTeX input. Empty: a gray `fx` chip. */
+.md-wysiwyg-body .rd-imath {
+  border-radius: 4px;
+  cursor: pointer;
+}
+
+.md-wysiwyg-body .rd-imath:hover {
+  background: var(--surface-raised);
+}
+
+.md-wysiwyg-body .rd-imath-empty {
+  padding: 0 5px;
+  border: 1px dashed var(--line);
+  border-radius: 4px;
+  color: var(--ink-soft);
+  font-size: 0.8em;
+  font-style: italic;
+}
+
+.md-wysiwyg-body .rd-imath-raw {
+  color: var(--ink-soft);
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-size: 0.9em;
+}
+
+/* Image and video blocks (MediaBlock.tsx): the media with an editable caption;
+   while empty, a card to pick a file or drop one. `data-align` places the
+   media (and the caption under it) on the line; centered is the default. The
+   body is as wide as the media — its set width, else its own — so the caption
+   wraps at the media's width (`fit-content` ignores the caption's own width:
+   it is `0` wide with a `100%` minimum). */
+.md-wysiwyg-body .rd-media {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  width: 100%;
+  margin: 0;
+}
+
+.md-wysiwyg-body .rd-media[data-align='left'] {
+  align-items: flex-start;
+}
+
+.md-wysiwyg-body .rd-media[data-align='right'] {
+  align-items: flex-end;
+}
+
+.md-wysiwyg-body .rd-media-body {
+  width: fit-content;
+  max-width: 100%;
+}
+
+.md-wysiwyg-body .rd-media-frame {
+  position: relative;
+  max-width: 100%;
+}
+
+.md-wysiwyg-body .rd-media-frame img,
+.md-wysiwyg-body .rd-media-frame video {
+  display: block;
+  max-width: 100%;
+  border-radius: 6px;
+}
+
+/* Resize handles at the media's edges and the toolbar (alignment, remove),
+   shown on hover — or when a toolbar button has focus, for the keyboard.
+   Hidden, they let pointer events through (a video's controls sit at its
+   bottom edge; the handles stop above them). */
+.md-wysiwyg-body .rd-media-handle {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  z-index: 1;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 10px;
+  cursor: ew-resize;
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity 0.12s;
+}
+
+.md-wysiwyg-body .rd-media-frame:has(video) .rd-media-handle {
+  bottom: 40px;
+}
+
+.md-wysiwyg-body .rd-media-handle[data-resize='left'] {
+  left: -5px;
+}
+
+.md-wysiwyg-body .rd-media-handle[data-resize='right'] {
+  right: -5px;
+}
+
+.md-wysiwyg-body .rd-media-handle::after {
+  content: '';
+  width: 4px;
+  height: 32px;
+  border-radius: 2px;
+  background: var(--accent);
+  box-shadow: 0 0 0 1.5px #ffffff;
+}
+
+.md-wysiwyg-body .rd-media-frame:hover .rd-media-handle {
+  opacity: 1;
+  pointer-events: auto;
+}
+
+.md-wysiwyg-body .rd-media-toolbar {
+  position: absolute;
+  top: 6px;
+  right: 6px;
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  padding: 2px;
+  border-radius: 6px;
+  background: rgb(0 0 0 / 55%);
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity 0.12s;
+}
+
+.md-wysiwyg-body .rd-media-frame:hover .rd-media-toolbar,
+.md-wysiwyg-body .rd-media-frame:focus-within .rd-media-toolbar {
+  opacity: 1;
+  pointer-events: auto;
+}
+
+.md-wysiwyg-body .rd-media-tool {
+  display: inline-flex;
+  padding: 4px;
+  border: none;
+  border-radius: 4px;
+  background: transparent;
+  color: #ffffff;
+  cursor: pointer;
+}
+
+.md-wysiwyg-body .rd-media-tool:hover {
+  background: rgb(255 255 255 / 20%);
+}
+
+.md-wysiwyg-body .rd-media-tool.active {
+  background: var(--accent);
+}
+
+.md-wysiwyg-body .rd-media-caption {
+  display: block;
+  width: 0;
+  min-width: 100%;
+  min-height: 1.4em;
+  margin-top: 4px;
+  padding: 0;
+  border: none;
+  outline: none;
+  resize: none;
+  overflow: hidden;
+  background: transparent;
+  color: var(--ink-soft);
+  font-family: inherit;
+  font-size: 0.9em;
+  line-height: 1.4;
+  text-align: center;
+}
+
+.md-wysiwyg-body .rd-media-card {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 6px;
+  width: 100%;
+  padding: 18px 12px;
+  border: 1px dashed var(--line);
+  border-radius: 8px;
+  background: var(--surface);
+  color: var(--ink-soft);
+}
+
+.md-wysiwyg-body .rd-media-card[data-dragging='true'] {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+}
+
+.md-wysiwyg-body .rd-media-card-icon {
+  width: 22px;
+  height: 22px;
+}
+
+.md-wysiwyg-body .rd-media-card-title {
+  color: var(--ink);
+  font-weight: 500;
+}
+
+.md-wysiwyg-body .rd-media-card-hint {
+  font-size: 0.85em;
+}
+
+.md-wysiwyg-body .rd-media-card-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.md-wysiwyg-body .rd-media-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 5px 10px;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: var(--surface);
+  color: var(--ink);
+  font-size: 12.5px;
+  font-weight: 500;
+  cursor: pointer;
+}
+
+.md-wysiwyg-body .rd-media-btn:hover {
+  background: var(--surface-raised);
+}
+
 /* No indent-guide lines anywhere in the editor: indented/nested blocks must
    not get the vertical line on their left. BlockNote draws it as a ::before
    border on every block inside a nested block group; `display: none` +
@@ -1084,10 +1520,32 @@ textarea.md-property-input {
   background-color: var(--accent-soft);
 }
 
-.md-pdf-preview-page {
-  display: block;
+/* Each preview page: its canvas with the citation highlight layered over it. */
+.md-pdf-preview-page-wrap {
+  position: relative;
+  width: fit-content;
   margin: 0 auto 8px;
   box-shadow: 0 1px 4px rgb(0 0 0 / 15%);
+}
+
+.md-pdf-preview-page {
+  display: block;
+}
+
+/* Highlight overlay for the cited passage (⌘-hover preview). Anchored
+ * at the canvas's top-left so it scales with the page during a live zoom;
+ * strips are positioned in CSS px over the rendered page. */
+.md-pdf-preview-hl {
+  position: absolute;
+  inset: 0;
+  transform-origin: 0 0;
+  pointer-events: none;
+}
+
+.md-pdf-preview-hl > div {
+  position: absolute;
+  border-radius: 1px;
+  background: rgba(250, 204, 21, 0.4);
 }
 
 .md-property-link {

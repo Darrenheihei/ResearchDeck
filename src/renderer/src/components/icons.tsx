@@ -16,6 +16,8 @@ export {
   RefreshCw as RefreshIcon,
   Search as SearchIcon,
   Sun as SunIcon,
+  Subscript as SubscriptIcon,
+  Superscript as SuperscriptIcon,
   Link as LinkIcon,
   Trash2 as TrashIcon,
   X as XIcon

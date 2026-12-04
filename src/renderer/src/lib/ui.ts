@@ -1,3 +1,5 @@
+import type { PdfRefResolution } from '@shared/types'
+
 export const btnPrimary =
   'inline-flex items-center justify-center gap-1.5 rounded-lg bg-accent px-3.5 py-2 text-sm font-medium text-white transition-colors hover:bg-accent-hover disabled:cursor-not-allowed disabled:opacity-50'
 
@@ -40,6 +42,15 @@ export function isPdfFile(relPath: string): boolean {
 /** True if the path points at a Markdown file. */
 export function isMarkdownFile(relPath: string): boolean {
   return relPath.toLowerCase().endsWith('.md')
+}
+
+/** The absolute path to reveal in the OS file manager for a resolved
+ * reference that can't be previewed in-app (a file outside the vault,
+ * whether or not it is a PDF); null when there is nothing to reveal. */
+export function revealablePath(resolved: PdfRefResolution): string | null {
+  if (resolved.kind === 'external') return resolved.absPath
+  if (resolved.kind === 'not-pdf') return resolved.absPath ?? null
+  return null
 }
 
 /** Formats an absolute path with a shortened middle for narrow UI. */
