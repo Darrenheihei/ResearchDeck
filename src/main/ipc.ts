@@ -2,7 +2,7 @@ import { promises as fsp } from 'node:fs'
 import { homedir } from 'node:os'
 import { basename, extname, relative, resolve, sep } from 'node:path'
 import { dialog, ipcMain, shell, clipboard, ClipboardItem, BrowserWindow, Menu } from 'electron'
-import { ATTACHMENTS_DIR } from '@shared/types'
+import { ASSETS_DIR, ATTACHMENTS_DIR } from '@shared/types'
 import type { AppSettings, PdfCitationPayload, Result, VaultErrorCode } from '@shared/types'
 import { encodeCitationHtml, sanitizeCitationPayload } from '@shared/citation'
 import { isTheme, readSettings, writeSettings } from './storage/appSettings'
@@ -116,6 +116,25 @@ function attachmentFileName(name: string): string {
   return `${stem === '' ? 'file' : stem}${ext}`
 }
 
+/** Where a file embedded in a note is stored (vault-relative): the `assets`
+ * folder next to the note when the vault has one there — the per-paper layout,
+ * a paper's folder holding its notes and an `assets` folder — otherwise the
+ * vault's attachments folder, created when missing. The `assets` folder is
+ * never created: a note without one keeps the default. */
+async function mediaImportFolder(root: string, noteRelPath: unknown): Promise<string> {
+  if (isValidRelPath(noteRelPath)) {
+    const slash = noteRelPath.lastIndexOf('/')
+    const folder = slash === -1 ? ASSETS_DIR : `${noteRelPath.slice(0, slash)}/${ASSETS_DIR}`
+    const isDir = await fsp
+      .stat(resolve(root, folder))
+      .then((stat) => stat.isDirectory())
+      .catch(() => false)
+    if (isDir) return folder
+  }
+  await fsp.mkdir(resolve(root, ATTACHMENTS_DIR), { recursive: true })
+  return ATTACHMENTS_DIR
+}
+
 export function registerIpcHandlers(): void {
   ipcMain.handle('app:getSettings', () => wrap(readSettings))
 
@@ -163,10 +182,11 @@ export function registerIpcHandlers(): void {
   )
 
   // Store a file the editor embeds in a note (an image or a video dropped in,
-  // picked or pasted) under the vault's attachments folder, so the note
-  // references it by a relative path. A file from the computer is copied from
-  // its path; pasted data is written. A clash with an existing file gets a
-  // `-2`, `-3`… suffix rather than an overwrite. Returns the relative path.
+  // picked or pasted) and return the path the note references it by: into the
+  // `assets` folder next to the note when the vault has one, otherwise under
+  // the vault's attachments folder (`mediaImportFolder`). A file from the
+  // computer is copied from its path; pasted data is written. A clash with an
+  // existing file gets a `-2`, `-3`… suffix rather than an overwrite.
   ipcMain.handle('vault:importFile', (_event, payload) =>
     wrap(async () => {
       const record = asRecord(payload)
@@ -181,17 +201,18 @@ export function registerIpcHandlers(): void {
       if (!vault) throw new VaultOpError('NOT_REGISTERED', 'Vault not found.')
       const safe = attachmentFileName(asString(record, 'name'))
       const root = resolve(vault.path)
-      await fsp.mkdir(resolve(root, ATTACHMENTS_DIR), { recursive: true })
+      const dir = await mediaImportFolder(root, record.noteRelPath)
+      await fsp.mkdir(resolve(root, dir), { recursive: true })
       const ext = extname(safe)
       const stem = basename(safe, ext)
-      let relPath = `${ATTACHMENTS_DIR}/${safe}`
+      let relPath = `${dir}/${safe}`
       for (let n = 2; ; n += 1) {
         const taken = await fsp
           .access(resolve(root, relPath))
           .then(() => true)
           .catch(() => false)
         if (!taken) break
-        relPath = `${ATTACHMENTS_DIR}/${stem}-${n}${ext}`
+        relPath = `${dir}/${stem}-${n}${ext}`
       }
       const target = resolve(root, relPath)
       if (absPath !== undefined) await fsp.copyFile(absPath, target)

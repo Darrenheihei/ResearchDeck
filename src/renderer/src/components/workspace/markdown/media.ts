@@ -12,7 +12,8 @@
  * `url` is what the element can load: a remote URL as is, a vault file through
  * `researchdeck://vault/<id>/<path>` (vaultProtocol.ts), which the main
  * process serves with the right content type and byte ranges, so a video can
- * seek. Imported files land in the vault's `attachments/` folder
+ * seek. Imported files land in the `assets` folder next to the note when the
+ * vault has one, otherwise in the vault's `attachments/` folder
  * (`vault:importFile`). A file dragged from the vault's own file tree is
  * referenced where it is, not copied.
  */
@@ -220,19 +221,26 @@ export function normalizeMediaBlocks(
   }
 }
 
-/** Stores a file the editor embeds under the vault's attachments folder and
- * returns its relative path (`vault:importFile`). A file from the computer —
- * dropped in or picked — is copied from its path, which Electron resolves for
- * a `File` (no bytes through the renderer, so a video costs nothing); pasted
- * image data has no path and travels as bytes. */
-export async function importMediaFile(vaultId: string, file: File): Promise<{ relPath: string }> {
+/** Stores a file the editor embeds (`vault:importFile`) and returns its
+ * vault-relative path: next to `noteRelPath` — the note receiving it — in its
+ * `assets` folder when the vault has one, otherwise under the vault's
+ * attachments folder. A file from the computer — dropped in or picked — is
+ * copied from its path, which Electron resolves for a `File` (no bytes through
+ * the renderer, so a video costs nothing); pasted image data has no path and
+ * travels as bytes. */
+export async function importMediaFile(
+  vaultId: string,
+  file: File,
+  noteRelPath: string
+): Promise<{ relPath: string }> {
   const absPath = window.fileBridge.getPathForFile(file)
   const res =
     absPath !== ''
-      ? await window.api.vault.importFile({ id: vaultId, name: file.name, absPath })
+      ? await window.api.vault.importFile({ id: vaultId, name: file.name, noteRelPath, absPath })
       : await window.api.vault.importFile({
           id: vaultId,
           name: file.name,
+          noteRelPath,
           data: new Uint8Array(await file.arrayBuffer())
         })
   if (!res.ok) throw new Error(res.error.message)

@@ -62,10 +62,16 @@ export interface VaultTree {
 /** Dedicated per-vault folder where research paper PDFs live. */
 export const RESEARCH_PAPERS_DIR = 'Research Papers'
 
-/** Per-vault folder where images and videos embedded in notes are stored —
- * Obsidian's default attachment folder, so the notes reference them by a
- * relative path that works there too. */
+/** Per-vault folder where images and videos embedded in notes are stored by
+ * default — Obsidian's default attachment folder, so the notes reference them
+ * by a relative path that works there too. */
 export const ATTACHMENTS_DIR = 'attachments'
+
+/** The folder next to a note that holds its embedded media when the vault has
+ * one there (the per-paper layout: a paper's folder holds its notes and an
+ * `assets` folder). A file embedded in the note goes there instead of into
+ * `attachments`. Never created: a note without one keeps the default. */
+export const ASSETS_DIR = 'assets'
 
 /** Result of resolving a `PDF` frontmatter reference. `not-pdf` is an
  * existing file that is not a PDF (a note, an image, …): inside the vault it
@@ -148,12 +154,15 @@ export interface ResearchDeckApi {
     readTree(payload: { id: string }): Promise<Result<VaultTree>>
     readFile(payload: { id: string; relPath: string }): Promise<Result<Uint8Array>>
     writeFile(payload: { id: string; relPath: string; data: Uint8Array }): Promise<Result<null>>
-    /** Stores a file under the vault's attachments folder (a name clash gets a
-     * `-2`, `-3`… suffix) and returns its vault-relative path: copied from
-     * `absPath` (a file from the computer) or written from `data` (pasted). */
+    /** Stores a file embedded in a note and returns its vault-relative path:
+     * copied from `absPath` (a file from the computer) or written from `data`
+     * (pasted). It goes into the `assets` folder next to `noteRelPath` (the
+     * note receiving it) when the vault has one, otherwise into the vault's
+     * attachments folder. A name clash gets a `-2`, `-3`… suffix. */
     importFile(payload: {
       id: string
       name: string
+      noteRelPath?: string
       absPath?: string
       data?: Uint8Array
     }): Promise<Result<{ relPath: string }>>

@@ -240,8 +240,9 @@ function BodyEditor({
   const { openFile, refreshTree } = useVault()
   const toast = useToast()
   // A file dropped into or pasted into the editor (BlockNote routes it to the
-  // image/video block its MIME type matches) is stored under the vault's
-  // attachments folder and shown through the vault protocol (MediaBlock.tsx).
+  // image/video block its MIME type matches) is stored next to this note, in
+  // its `assets` folder when the vault has one — else under the vault's
+  // attachments folder — and shown through the vault protocol (MediaBlock.tsx).
   const editor = useCreateBlockNote(
     {
       schema: bodySchema,
@@ -249,9 +250,9 @@ function BodyEditor({
         // BlockNote drops the error of a failed upload silently (the block it
         // inserted just stays empty), so it is reported here.
         try {
-          const { relPath } = await importMediaFile(vaultId, file)
+          const { relPath: mediaPath } = await importMediaFile(vaultId, file, relPath)
           void refreshTree()
-          return vaultMediaUrl(vaultId, relPath)
+          return vaultMediaUrl(vaultId, mediaPath)
         } catch (err) {
           console.error('[viewer] Failed to store the dropped file in the vault:', err)
           toast.push(
