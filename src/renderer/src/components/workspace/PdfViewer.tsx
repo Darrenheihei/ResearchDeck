@@ -36,6 +36,16 @@ interface PdfViewerProps {
 }
 
 const BASE_MAX = 896 // fit-width cap (max-w-4xl), keeps pages sane on wide panes
+
+/**
+ * Horizontal slack for fusing a highlighted line's runs, as a fraction of the
+ * line box height (`selectionStrips`). Half a line box: wider than any word
+ * space (LaTeX's Computer Modern space is a third of an em), narrower than a
+ * column gutter — so a line's words fuse into one continuous strip, and only
+ * its words. Shared by the search and the selection painters, so a selected
+ * passage reads exactly like a searched one.
+ */
+const HIGHLIGHT_GAP_SLACK = 0.5
 const ZOOM_MIN = 0.5
 const ZOOM_MAX = 3
 const ZOOM_STEPS = [0.5, 0.67, 0.8, 0.9, 1, 1.1, 1.25, 1.5, 1.75, 2, 2.5, 3]
@@ -1122,11 +1132,10 @@ function PdfBody({
           match.dom.push(range)
           boxes.push(...coveredBoxes(range, wrapRect))
         }
-        // Half a line box of slack: wider than any word space (LaTeX's
-        // Computer Modern space is a third of an em), narrower than a column
-        // gutter — so the passage's words fuse, and only its words.
         const strips = perWrapper.get(wrapper) ?? []
-        strips.push(...selectionStrips(boxes, 0.5).map((strip) => ({ ...strip, active })))
+        strips.push(
+          ...selectionStrips(boxes, HIGHLIGHT_GAP_SLACK).map((strip) => ({ ...strip, active }))
+        )
         perWrapper.set(wrapper, strips)
       }
     }
@@ -1348,7 +1357,8 @@ function PdfBody({
   // paint is therefore hidden (`.textLayer ::selection`) and the selection is
   // drawn here as page overlays instead, from the same geometry the search
   // highlights use (`coveredBoxes` + `selectionStrips`): clipped per selected
-  // text-layer span. Repainted on every selection change and after
+  // text-layer span, a line's words fused across word gaps
+  // (`HIGHLIGHT_GAP_SLACK`). Repainted on every selection change and after
   // zoom/rescale (the overlays live in page coordinates). The selection is
   // also recorded as per-page offsets (`selectionPiecesRef`) so it survives a
   // text-layer rebuild — see `restoreSelection`.
@@ -1399,7 +1409,7 @@ function PdfBody({
             end: pieceEnd
           })
         }
-        appendStrips(wrapper, selectionStrips(boxes), 'selection-highlight')
+        appendStrips(wrapper, selectionStrips(boxes, HIGHLIGHT_GAP_SLACK), 'selection-highlight')
       }
     }
     selectionPiecesRef.current = pieces
@@ -1457,21 +1467,34 @@ function PdfBody({
   // clobbered by `restoreSelection`. A pointer interaction that ends with no
   // selection (a click) is a deliberate clear: forget the recorded selection
   // so a render pass in flight cannot resurrect it.
+  //
+  // Only the primary button arms the guard. A right-click opens the native
+  // context menu (see main's `context-menu` handler), which takes the mouse-up
+  // with it: armed on it, the guard would stay up for good, every restore after
+  // a zoom would be skipped, and the selection would be lost. The menu and a
+  // window blur (⌘-tab mid-drag) disarm for the same reason.
   useEffect(() => {
-    const down = (): void => {
-      pointerDownRef.current = true
+    const down = (e: PointerEvent): void => {
+      if (e.isPrimary && e.button === 0) pointerDownRef.current = true
     }
     const up = (): void => {
       pointerDownRef.current = false
       if (document.getSelection()?.isCollapsed) selectionPiecesRef.current = []
     }
+    const disarm = (): void => {
+      pointerDownRef.current = false
+    }
     window.addEventListener('pointerdown', down)
     window.addEventListener('pointerup', up)
     window.addEventListener('pointercancel', up)
+    window.addEventListener('contextmenu', disarm)
+    window.addEventListener('blur', disarm)
     return () => {
       window.removeEventListener('pointerdown', down)
       window.removeEventListener('pointerup', up)
       window.removeEventListener('pointercancel', up)
+      window.removeEventListener('contextmenu', disarm)
+      window.removeEventListener('blur', disarm)
     }
   }, [])
 
