@@ -25,6 +25,7 @@ import {
 import { openCitation } from './markdown/CitationInline'
 import { decodeCitationHtml } from '@shared/citation'
 import { BlockSideMenu } from './markdown/SideMenuOffset'
+import { ImportModeDialog } from './markdown/ImportModeDialog'
 import { useScrollMemory } from './useScrollMemory'
 import { EditorFormattingToolbar } from './markdown/FormattingToolbar'
 import {
@@ -37,6 +38,8 @@ import {
   importMediaFile,
   isMediaDrag,
   mediaDrops,
+  unsupportedDropMessage,
+  unsupportedDropNames,
   vaultMediaUrl,
   type MediaDrop
 } from './markdown/media'
@@ -49,14 +52,25 @@ import {
 } from './markdown/QaBlock'
 import type { QaEditorLike } from './markdown/QaBlock'
 import { useVault } from '../../state/VaultContext'
+import { useToast } from '../../state/ToastContext'
 import { parseFrontmatter } from './markdown/frontmatter'
 import type { FrontmatterData, FrontmatterValue } from './markdown/frontmatter'
 import { DatePicker } from './markdown/DatePicker'
-import type { PdfRefResolution } from '@shared/types'
+import type { ImportMode, PdfRefResolution } from '@shared/types'
 import { updateBody } from '../../lib/vaultClient'
-import { revealablePath } from '../../lib/ui'
+import { btnIcon, revealablePath } from '../../lib/ui'
+import { ChevronDownIcon, ChevronUpIcon, XIcon } from '../icons'
 import { registerBodyEditor } from './markdown/editorRegistry'
 import { PdfPreviewPopover } from './PdfPreviewPopover'
+import {
+  clearSearchHighlights,
+  findMatches,
+  paintSearchHighlights,
+  scrollMatchIntoView,
+  selectedNoteText,
+  selectionStart,
+  type SearchMatch
+} from './markdown/search'
 
 interface MarkdownViewerProps {
   vaultId: string
@@ -235,26 +249,54 @@ function BodyEditor({
   // property commit) never reset the editor mid-typing.
   const [initialOnce] = useState(initial)
   const { openFile, refreshTree } = useVault()
+  const toast = useToast()
+  // An external file brought into the editor: the user chooses how the note
+  // keeps it (ImportModeDialog). One prompt at a time; the files of a
+  // multi-file drop queue up behind it.
+  const importQueueRef = useRef<Array<{ file: File; resolve: (mode: ImportMode | null) => void }>>(
+    []
+  )
+  const [importPrompt, setImportPrompt] = useState<{ file: File } | null>(null)
+  const chooseImportMode = useCallback(
+    (file: File): Promise<ImportMode | null> =>
+      new Promise((resolve) => {
+        importQueueRef.current.push({ file, resolve })
+        setImportPrompt((current) => current ?? { file })
+      }),
+    []
+  )
+  const settleImport = useCallback((mode: ImportMode | null): void => {
+    importQueueRef.current.shift()?.resolve(mode)
+    setImportPrompt(importQueueRef.current[0] ?? null)
+  }, [])
+
   // A file dropped into or pasted into the editor (BlockNote routes it to the
-  // image/video block its MIME type matches) is stored under the vault's
-  // attachments folder and shown through the vault protocol (MediaBlock.tsx).
+  // image/video block its MIME type matches) is copied, moved or referenced —
+  // as chosen when it is brought in — next to this note, and shown through
+  // the vault protocol (MediaBlock.tsx).
   const editor = useCreateBlockNote(
     {
       schema: bodySchema,
       uploadFile: async (file) => {
-        // BlockNote drops the error of a failed upload silently (the block it
-        // inserted just stays empty), so it is reported here.
         try {
-          const { relPath } = await importMediaFile(vaultId, file)
-          void refreshTree()
-          return vaultMediaUrl(vaultId, relPath)
+          // Pasted data has no file behind it: it can only be stored.
+          const mode =
+            window.fileBridge.getPathForFile(file) === '' ? 'copy' : await chooseImportMode(file)
+          if (mode === null) return '' // declined: nothing is embedded
+          const url = await importMediaFile(vaultId, file, relPath, mode)
+          if (mode !== 'reference') void refreshTree()
+          return url
         } catch (err) {
-          console.error('[viewer] Failed to store the dropped file in the vault:', err)
+          console.error('[viewer] Failed to bring the file into the vault:', err)
+          toast.push(
+            'error',
+            `Could not embed "${file.name}": ${err instanceof Error ? err.message : String(err)}`
+          )
           throw err
         }
       }
     },
-    [initialOnce, relPath]
+    [initialOnce, relPath, toast, chooseImportMode]
   )
   // Dev-only: the live editor on `window`, to inspect editor UI from the
   // DevTools console (e.g. `__rdEditor.getExtension('sideMenu')`).
@@ -265,6 +307,135 @@ function BodyEditor({
       Reflect.deleteProperty(window, '__rdEditor')
     }
   }, [editor])
+
+  // ⌘/Ctrl-F finds text in the note (the app menu has no such accelerator, so
+  // the key reaches the renderer): the text selected at that moment — e.g.
+  // dragged over with the right button — becomes the query, and the search
+  // starts at the first match from the selection. The matches are painted
+  // over the text (markdown/search.ts); Enter / ⇧Enter step through them,
+  // Escape closes. A bar like the PDF's.
+  const [searchOpen, setSearchOpen] = useState(false)
+  const [searchQuery, setSearchQuery] = useState('')
+  const [searchMatches, setSearchMatches] = useState<SearchMatch[]>([])
+  const [searchIndex, setSearchIndex] = useState(0)
+  const searchInputRef = useRef<HTMLInputElement | null>(null)
+  // Mirrors for the handlers that run between renders (the key listener, the
+  // editor's onChange).
+  const searchOpenRef = useRef(false)
+  const searchQueryRef = useRef('')
+  const searchIndexRef = useRef(0)
+  // Where a search starts: the selection when it was opened.
+  const searchFromRef = useRef(0)
+  const searchTimerRef = useRef<number | null>(null)
+
+  const cancelSearchRefresh = useCallback((): void => {
+    if (searchTimerRef.current !== null) window.clearTimeout(searchTimerRef.current)
+    searchTimerRef.current = null
+  }, [])
+
+  // Finds the query and shows the matches. `keepIndex`: after an edit, the
+  // current match stays the current one (as far as there are matches);
+  // otherwise the search starts at the first match from where it was opened
+  // (the selected text's own occurrence) — for that one run only, so editing
+  // the query then starts from the top, as any find bar does.
+  const runSearch = useCallback(
+    (query: string, keepIndex: boolean): void => {
+      const found = query === '' ? [] : findMatches(editor, query)
+      let index = 0
+      if (found.length > 0) {
+        const at = found.findIndex((match) => match.pos >= searchFromRef.current)
+        index = keepIndex ? Math.min(searchIndexRef.current, found.length - 1) : at === -1 ? 0 : at
+      }
+      searchFromRef.current = 0
+      searchIndexRef.current = index
+      setSearchMatches(found)
+      setSearchIndex(index)
+      paintSearchHighlights(editor, found, index)
+      if (found.length > 0) scrollMatchIntoView(editor, found[index])
+    },
+    [editor]
+  )
+
+  const onSearchInput = (value: string): void => {
+    setSearchQuery(value)
+    searchQueryRef.current = value
+    cancelSearchRefresh()
+    searchTimerRef.current = window.setTimeout(() => {
+      searchTimerRef.current = null
+      if (searchOpenRef.current) runSearch(value, false)
+    }, 200)
+  }
+
+  const openSearch = useCallback((): void => {
+    searchOpenRef.current = true
+    searchFromRef.current = selectionStart(editor)
+    cancelSearchRefresh()
+    const selected = selectedNoteText(editor)
+    if (selected !== '') {
+      setSearchQuery(selected)
+      searchQueryRef.current = selected
+    }
+    setSearchOpen(true)
+    runSearch(searchQueryRef.current, false)
+    // The input mounts with the bar: focus it on the next frame, its text
+    // selected so typing replaces it.
+    requestAnimationFrame(() => {
+      searchInputRef.current?.focus()
+      searchInputRef.current?.select()
+    })
+  }, [editor, runSearch, cancelSearchRefresh])
+
+  const closeSearch = useCallback((): void => {
+    searchOpenRef.current = false
+    cancelSearchRefresh()
+    clearSearchHighlights()
+    setSearchMatches([])
+    setSearchIndex(0)
+    setSearchOpen(false)
+  }, [cancelSearchRefresh])
+
+  const goToMatch = (index: number): void => {
+    const total = searchMatches.length
+    if (total === 0) return
+    const next = ((index % total) + total) % total
+    searchIndexRef.current = next
+    setSearchIndex(next)
+    paintSearchHighlights(editor, searchMatches, next)
+    scrollMatchIntoView(editor, searchMatches[next])
+  }
+
+  // ⌘/Ctrl-F opens the search; Escape closes it (Enter and ⇧Enter are the
+  // input's own).
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent): void => {
+      if (e.key === 'Escape' && searchOpenRef.current) {
+        e.preventDefault()
+        closeSearch()
+        return
+      }
+      if (!(e.metaKey || e.ctrlKey) || e.altKey) return
+      if (e.key.toLowerCase() === 'f') {
+        e.preventDefault()
+        openSearch()
+      }
+    }
+    window.addEventListener('keydown', onKey)
+    return () => window.removeEventListener('keydown', onKey)
+  }, [openSearch, closeSearch])
+
+  // The highlights live in the DOM: they go when the note does.
+  useEffect(() => () => clearSearchHighlights(), [])
+
+  // An edit moves the text under the highlights: find again (debounced),
+  // keeping the current match.
+  const scheduleSearchRefresh = useCallback((): void => {
+    if (!searchOpenRef.current) return
+    cancelSearchRefresh()
+    searchTimerRef.current = window.setTimeout(() => {
+      searchTimerRef.current = null
+      if (searchOpenRef.current) runSearch(searchQueryRef.current, true)
+    }, 300)
+  }, [cancelSearchRefresh, runSearch])
   const saveTimerRef = useRef<number | null>(null)
   const dirtyRef = useRef(false)
   /** Inline citations present after the last change, so a deleted one can be
@@ -382,6 +553,16 @@ function BodyEditor({
     const el = wrapperRef.current
     if (!el) return
     const onPaste = (e: ClipboardEvent): void => {
+      // A pasted file that is not media is turned away here, before the
+      // editor's own paste handling: BlockNote's generic file block accepts
+      // anything and would quietly upload it into the vault.
+      const unsupported = e.clipboardData === null ? [] : unsupportedDropNames(e.clipboardData)
+      if (unsupported.length > 0) {
+        e.preventDefault()
+        e.stopPropagation()
+        toast.push('error', unsupportedDropMessage(unsupported))
+        return
+      }
       const payload = decodeCitationHtml(e.clipboardData?.getData('text/html') ?? '')
       if (payload === null) return
       e.preventDefault()
@@ -390,7 +571,7 @@ function BodyEditor({
     }
     el.addEventListener('paste', onPaste, true)
     return () => el.removeEventListener('paste', onPaste, true)
-  }, [editor])
+  }, [editor, toast])
 
   // Links to vault files — the reference entries (`[smith2023, p.4](papers/x.pdf#page=4)`)
   // — must not navigate the window: open the file instead, at the page when
@@ -415,6 +596,29 @@ function BodyEditor({
     el.addEventListener('click', onClick, true)
     return () => el.removeEventListener('click', onClick, true)
   }, [vaultId, openFile])
+
+  // Right-click on a link to a vault file or folder in the note body: the file
+  // tree's context menu on the link's target (`showLinkMenu`). Web links keep
+  // the editor's usual text menu. Any other link has its default suppressed at
+  // once — Chromium then never asks for a menu, so the text menu never appears
+  // over this one — and a target that doesn't resolve to a vault entry gets no
+  // menu, as a click on it opens nothing. The properties panel does the same
+  // for its own values (`Properties`).
+  useEffect(() => {
+    const el = wrapperRef.current
+    if (el === null) return
+    const onContextMenu = (e: MouseEvent): void => {
+      const target = e.target
+      if (!(target instanceof Element)) return
+      const href = target.closest('a[href]')?.getAttribute('href')?.trim() ?? ''
+      if (href === '' || /^(https?:|mailto:|javascript:|#)/i.test(href)) return
+      e.preventDefault()
+      e.stopPropagation()
+      showLinkMenu(vaultId, linkRefOf(href))
+    }
+    el.addEventListener('contextmenu', onContextMenu, true)
+    return () => el.removeEventListener('contextmenu', onContextMenu, true)
+  }, [vaultId])
 
   // ⌘-hover preview over a citation — an inline `[^n]` marker (its target
   // read from the reference entry) or a reference link into a vault PDF.
@@ -553,7 +757,9 @@ function BodyEditor({
   // no block to create first. Handled here, in the capture phase, so the
   // editor's own file-drop handler never sees it (that one inserts a block
   // too, and swallows the error of a failed upload, leaving an empty block).
-  // Other file types are left to it. A drop onto an empty media block's card
+  // Any other file type is turned away with a notification, here and ahead
+  // of the editor: its generic file block accepts anything, and would quietly
+  // upload the file into the vault. A drop onto an empty media block's card
   // fills that card instead (MediaBlock.tsx).
   useEffect(() => {
     const el = wrapperRef.current
@@ -595,9 +801,11 @@ function BodyEditor({
       // An empty block under the pointer (a fresh paragraph) becomes the media
       // block itself; otherwise one is inserted where the pointer landed —
       // beside the block, or inside a list item — or at the end.
+      const emptyUnder =
+        at !== null && Array.isArray(at.block.content) && at.block.content.length === 0 ? at : null
       const id =
-        at !== null && Array.isArray(at.block.content) && at.block.content.length === 0
-          ? editor.updateBlock(at.block, partial).id
+        emptyUnder !== null
+          ? editor.updateBlock(emptyUnder.block, partial).id
           : at !== null
             ? editor.insertBlocks([partial], at.block, at.placement)[0]?.id
             : last === undefined
@@ -606,27 +814,37 @@ function BodyEditor({
       if (id === undefined) return
       try {
         // A vault file (dragged from the file tree) is referenced where it
-        // is; an OS file is stored first.
+        // is; an OS file is brought in as chosen (nothing, if declined).
         const url =
           drop.source === 'vault'
             ? vaultMediaUrl(vaultId, drop.relPath)
             : editor.uploadFile === undefined
               ? undefined
               : await editor.uploadFile(drop.file, id)
-        if (typeof url === 'string') editor.updateBlock({ id }, { props: { url } })
+        if (typeof url === 'string' && url !== '') editor.updateBlock({ id }, { props: { url } })
+        else if (emptyUnder === null && drop.source !== 'vault') editor.removeBlocks([id]) // declined: the placeholder goes
       } catch (err) {
         console.error('[viewer] Failed to embed the dropped file:', err)
+        toast.push(
+          'error',
+          `Could not embed "${name}": ${err instanceof Error ? err.message : String(err)}`
+        )
       }
     }
 
     const onDrop = (e: DragEvent): void => {
-      const drops = e.dataTransfer === null ? [] : mediaDrops(e.dataTransfer)
-      if (drops.length === 0) return
       const target = e.target
-      if (target instanceof Element && target.closest('.rd-media-card') !== null) return
+      const onMediaCard = target instanceof Element && target.closest('.rd-media-card') !== null
+      const unsupported = e.dataTransfer === null ? [] : unsupportedDropNames(e.dataTransfer)
+      const drops = e.dataTransfer === null ? [] : mediaDrops(e.dataTransfer)
+      if (unsupported.length === 0 && drops.length === 0) return
+      // Media onto a card is the card's own business (MediaBlock.tsx).
+      if (onMediaCard && unsupported.length === 0) return
       e.preventDefault()
       e.stopPropagation()
       if (target instanceof Element) dismissDropCursor(target)
+      if (unsupported.length > 0) toast.push('error', unsupportedDropMessage(unsupported))
+      if (onMediaCard) return
       for (const drop of drops) void insertOne(drop, e.clientX, e.clientY)
     }
     el.addEventListener('drop', onDrop, true)
@@ -643,7 +861,7 @@ function BodyEditor({
       el.removeEventListener('drop', onDrop, true)
       el.removeEventListener('dragover', onDragOver, true)
     }
-  }, [editor, vaultId])
+  }, [editor, vaultId, toast])
 
   // Two default behaviors would convert an empty CALLOUT itself when the
   // caret is in its body: block-type keyboard shortcuts (⌘⇧7, ⌘⌥C, ...) and
@@ -820,6 +1038,63 @@ function BodyEditor({
 
   return (
     <div ref={wrapperRef} className="md-wysiwyg-body">
+      {searchOpen && (
+        // Over the note's top-right corner, under the tab strip — where the
+        // PDF's search bar is. Fixed, so it stays put while the note scrolls.
+        <div className="fixed right-3 top-12 z-30 flex items-center gap-1 rounded-lg border border-line bg-surface px-2 py-1.5 shadow-lg">
+          <input
+            ref={searchInputRef}
+            type="text"
+            value={searchQuery}
+            placeholder="Search in note"
+            spellCheck={false}
+            className="w-44 bg-transparent text-sm text-ink outline-none placeholder:text-ink-soft"
+            onChange={(e) => onSearchInput(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === 'Enter') {
+                e.preventDefault()
+                e.stopPropagation()
+                goToMatch(searchIndex + (e.shiftKey ? -1 : 1))
+              } else if (e.key === 'Escape') {
+                e.preventDefault()
+                e.stopPropagation()
+                closeSearch()
+              }
+            }}
+          />
+          <span className="min-w-16 whitespace-nowrap text-center text-xs tabular-nums text-ink-soft">
+            {searchQuery
+              ? searchMatches.length > 0
+                ? `${searchIndex + 1}/${searchMatches.length}`
+                : 'No matches'
+              : ''}
+          </span>
+          <button
+            type="button"
+            className={btnIcon}
+            title="Previous match (Shift+Enter)"
+            onClick={() => goToMatch(searchIndex - 1)}
+          >
+            <ChevronUpIcon className="h-4 w-4" />
+          </button>
+          <button
+            type="button"
+            className={btnIcon}
+            title="Next match (Enter)"
+            onClick={() => goToMatch(searchIndex + 1)}
+          >
+            <ChevronDownIcon className="h-4 w-4" />
+          </button>
+          <button
+            type="button"
+            className={btnIcon}
+            title="Close search (Esc)"
+            onClick={closeSearch}
+          >
+            <XIcon className="h-4 w-4" />
+          </button>
+        </div>
+      )}
       <BlockNoteView
         editor={editor}
         theme={theme}
@@ -842,6 +1117,7 @@ function BodyEditor({
             pruningRef.current = false
           }
           scheduleSave()
+          scheduleSearchRefresh()
         }}
       >
         <EditorFormattingToolbar />
@@ -894,6 +1170,9 @@ function BodyEditor({
           }}
         />
       )}
+      {importPrompt !== null && (
+        <ImportModeDialog fileName={importPrompt.file.name} onChoose={settleImport} />
+      )}
     </div>
   )
 }
@@ -904,6 +1183,60 @@ function isPdfKey(key: string): boolean {
 
 function isUrlValue(value: string): boolean {
   return /^https?:\/\//i.test(value.trim())
+}
+
+/** Where a link in a note points, as a click on it takes it: the destination
+ * without its hash (`#page=3`). */
+function linkRefOf(href: string): string {
+  return parseLinkTarget(href)?.ref ?? href
+}
+
+/** The file menu on a link's target (a right-click in the note body or in the
+ * properties panel): the target is resolved as a click resolves it, and a
+ * vault file or folder gets the tree's menu — Open, Open in default app, Show
+ * in Finder, Delete — carried out by the tree's menu handler. Anything else
+ * (a web page, a path outside the vault, nothing found) gets no menu. */
+function showLinkMenu(vaultId: string, ref: string): void {
+  void window.api.vault
+    .resolveLink({ id: vaultId, ref })
+    .then((res) => {
+      if (!res.ok || res.data.kind !== 'vault') return
+      return window.api.app.showFileMenu({
+        relPath: res.data.relPath,
+        kind: res.data.isDirectory ? 'directory' : 'file'
+      })
+    })
+    .catch((err) => {
+      console.error('[viewer] Failed to open the link menu:', err)
+    })
+}
+
+/** Whether a property value reads as a path to something local — a slash, a
+ * file extension, or Obsidian's `[[target|alias]]` — as opposed to a title, a
+ * name or a category; and if so, what it points at. Null otherwise. */
+function propertyPathRef(text: string): string | null {
+  const t = text.trim()
+  if (t === '') return null
+  const wiki = /^\[\[([^|\]]+)(?:\|[^\]]*)?\]\]$/.exec(t)
+  if (wiki !== null) return linkRefOf(wiki[1].trim())
+  if (!/[/\\]/.test(t) && !/\.[A-Za-z0-9]{1,8}$/.test(t)) return null
+  return linkRefOf(t)
+}
+
+/** The local target under a right-click in the properties panel: a link's
+ * destination (web links excluded — they keep the default), the `PDF`
+ * reference's path, or a value written as a path. Null when there is none. */
+function propertyContextRef(target: Element): string | null {
+  const link = target.closest<HTMLAnchorElement>('a[href]')
+  if (link !== null) {
+    const href = link.getAttribute('href')?.trim() ?? ''
+    if (href === '' || /^(https?:|mailto:|javascript:|#)/i.test(href)) return null
+    return linkRefOf(href)
+  }
+  const reference = target.closest<HTMLElement>('[data-ref]')
+  if (reference !== null) return reference.dataset.ref ?? null
+  const value = target.closest<HTMLElement>('.md-property-value, .md-property-chip')
+  return value === null ? null : propertyPathRef(value.textContent ?? '')
 }
 
 /** Fields rendered as a 5-star rating widget instead of a text value. */
@@ -1627,6 +1960,8 @@ function PropertyRow({
               <button
                 type="button"
                 className="md-property-link md-property-value"
+                // The reference itself, for the panel's right-click menu.
+                data-ref={serialized}
                 title={previewOpen ? undefined : `${serialized} — hold ⌘ to preview`}
                 onMouseEnter={(e) => {
                   cancelHide()
@@ -1736,8 +2071,20 @@ function Properties({
   vaultId: string
 }): React.JSX.Element {
   const entries = Object.entries(data)
+  // Right-click on a value that points at a local file or folder — the `PDF`
+  // reference, a link, or a value written as a path — gets the file tree's
+  // menu on its target, as a link in the body does (`showLinkMenu`). Web
+  // links and plain values keep the default.
+  const onContextMenu = (e: React.MouseEvent<HTMLDivElement>): void => {
+    const target = e.target
+    if (!(target instanceof Element)) return
+    const ref = propertyContextRef(target)
+    if (ref === null) return
+    e.preventDefault()
+    showLinkMenu(vaultId, ref)
+  }
   return (
-    <div className="md-properties">
+    <div className="md-properties" onContextMenu={onContextMenu}>
       {entries.map(([key, value]) => (
         <PropertyRow
           key={key}

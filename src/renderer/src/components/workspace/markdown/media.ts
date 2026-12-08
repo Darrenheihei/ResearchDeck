@@ -8,16 +8,20 @@
  * size suffix (`![caption|300](…)`, pixels) and a left/right-aligned one has
  * its line wrapped in `<div align="…">`, as equations do. A vault file is
  * referenced by its
- * vault-relative path, a remote one by its URL. Inside the editor a block's
- * `url` is what the element can load: a remote URL as is, a vault file through
+ * vault-relative path, a remote one by its URL, a file outside the vault by
+ * its `file://` URL. Inside the editor a block's `url` is what the element can
+ * load: a remote URL as is, a vault file through
  * `researchdeck://vault/<id>/<path>` (vaultProtocol.ts), which the main
  * process serves with the right content type and byte ranges, so a video can
- * seek. Imported files land in the vault's `attachments/` folder
- * (`vault:importFile`). A file dragged from the vault's own file tree is
+ * seek, and an external file through `researchdeck://external/<path>`. A file
+ * brought in from the computer is copied or moved — as chosen when it is
+ * brought in — into the `assets` folder next to the note when the vault has
+ * one, otherwise into the vault's `attachments/` folder (`vault:importFile`),
+ * or referenced where it is. A file dragged from the vault's own file tree is
  * referenced where it is, not copied.
  */
 
-import { ATTACHMENTS_DIR } from '@shared/types'
+import { ATTACHMENTS_DIR, type ImportMode } from '@shared/types'
 import { isImageFile, isVideoFile } from '../../../lib/ui'
 
 export { ATTACHMENTS_DIR }
@@ -25,6 +29,10 @@ export { ATTACHMENTS_DIR }
 type MediaProps = Record<string, unknown> | undefined
 
 const VAULT_URL_RE = /^researchdeck:\/\/vault\/([^/]+)\/(.+)$/
+/** The editor's URL for a file outside every vault, referenced where it is. */
+const EXTERNAL_URL_RE = /^researchdeck:\/\/external\/(.+)$/
+/** How the file refers to an external file: by its `file://` URL. */
+const FILE_URL_RE = /^file:\/\//i
 const REMOTE_URL_RE = /^(?:https?:|data:|blob:)/i
 
 /** The URL the editor loads a vault file from. */
@@ -32,11 +40,21 @@ export function vaultMediaUrl(vaultId: string, relPath: string): string {
   return `researchdeck://vault/${vaultId}/${relPath.split('/').map(encodeURIComponent).join('/')}`
 }
 
+/** The URL the editor loads an external file from (served by the vault
+ * protocol's `external` host). */
+export function externalMediaUrl(fileUrl: string): string {
+  return `researchdeck://external/${encodeURIComponent(fileUrl)}`
+}
+
 /** The reference the file holds for a block's url: a vault URL back to its
- * relative path; anything else (a remote URL) as is. */
+ * relative path, an external one back to its `file://` URL; anything else (a
+ * remote URL) as is. */
 export function mediaRef(url: string): string {
-  const match = VAULT_URL_RE.exec(url)
-  return match === null ? url : match[2].split('/').map(decodeURIComponent).join('/')
+  const vault = VAULT_URL_RE.exec(url)
+  if (vault !== null) return vault[2].split('/').map(decodeURIComponent).join('/')
+  const external = EXTERNAL_URL_RE.exec(url)
+  if (external !== null) return decodeURIComponent(external[1])
+  return url
 }
 
 /** Hides the editor's drop cursor (ProseMirror's blue line) after a drop our
@@ -155,6 +173,30 @@ export function mediaDrops(dataTransfer: DataTransfer): MediaDrop[] {
   return out
 }
 
+/** What a drag or paste carries that cannot be embedded — OS files that are
+ * neither images nor videos, or a vault path that is not one — by name. Such
+ * files must be turned away before BlockNote sees them: its generic file block
+ * accepts anything and would quietly upload the file into the vault. */
+export function unsupportedDropNames(dataTransfer: DataTransfer): string[] {
+  const out: string[] = []
+  for (const file of Array.from(dataTransfer.files)) {
+    if (mediaKindFor(file) === null) out.push(file.name)
+  }
+  if (dataTransfer.files.length === 0 && dataTransfer.types.includes(VAULT_PATH_TYPE)) {
+    const relPath = dataTransfer.getData(VAULT_PATH_TYPE)
+    if (relPath !== '' && mediaKindFor({ type: '', name: relPath }) === null) {
+      out.push(relPath.slice(relPath.lastIndexOf('/') + 1))
+    }
+  }
+  return out
+}
+
+/** The notification for files that were turned away. */
+export function unsupportedDropMessage(names: string[]): string {
+  const what = names.length === 1 ? `"${names[0]}"` : `${names.length} files`
+  return `Can’t embed ${what} — only images and videos can be embedded in a note.`
+}
+
 /** The vault path behind a file's media reference: Markdown's destination is
  * percent-encoded as Obsidian writes it (`attachments/my%20pic.png`, what
  * `mediaToMarkdown` produces); a malformed escape is kept as written. */
@@ -180,7 +222,11 @@ export function normalizeMediaBlocks(
     const props = block.props as MediaProps
     if ((block.type === 'image' || block.type === 'video') && props !== undefined) {
       const url = typeof props.url === 'string' ? props.url : ''
-      if (url !== '' && !REMOTE_URL_RE.test(url) && !VAULT_URL_RE.test(url)) {
+      // An external file, referenced by its `file://` URL: loaded through the
+      // vault protocol. Decoded first, as the reference is encoded in the file.
+      if (FILE_URL_RE.test(url)) {
+        props.url = externalMediaUrl(decodeMediaRef(url))
+      } else if (url !== '' && !REMOTE_URL_RE.test(url) && !VAULT_URL_RE.test(url)) {
         // Decoded first: the reference is encoded in the file, and the vault
         // URL encodes it again — a space saved as `%20` would otherwise be
         // looked for under the literal name `%20`.
@@ -194,21 +240,43 @@ export function normalizeMediaBlocks(
   }
 }
 
-/** Stores a file the editor embeds under the vault's attachments folder and
- * returns its relative path (`vault:importFile`). A file from the computer —
- * dropped in or picked — is copied from its path, which Electron resolves for
- * a `File` (no bytes through the renderer, so a video costs nothing); pasted
- * image data has no path and travels as bytes. */
-export async function importMediaFile(vaultId: string, file: File): Promise<{ relPath: string }> {
+/** Brings a file the editor embeds into the note and returns the URL the
+ * editor loads it from, by `mode` (see `ImportMode`): a copy is stored next to
+ * `noteRelPath` — the note receiving it — in its `assets` folder when the vault
+ * has one, otherwise under the vault's attachments folder; a move is stored
+ * the same way and leaves its current location; a reference stores nothing
+ * and links to the file where it is (`vault:referenceFile`). A file from the
+ * computer — dropped in or picked — is handled by path, which Electron
+ * resolves for a `File` (no bytes through the renderer, so a video costs
+ * nothing); pasted image data has no path, travels as bytes, and can only be
+ * stored. */
+export async function importMediaFile(
+  vaultId: string,
+  file: File,
+  noteRelPath: string,
+  mode: ImportMode
+): Promise<string> {
   const absPath = window.fileBridge.getPathForFile(file)
+  if (mode === 'reference' && absPath !== '') {
+    const ref = await window.api.vault.referenceFile({ absPath })
+    if (!ref.ok) throw new Error(ref.error.message)
+    return externalMediaUrl(ref.data.fileUrl)
+  }
   const res =
     absPath !== ''
-      ? await window.api.vault.importFile({ id: vaultId, name: file.name, absPath })
+      ? await window.api.vault.importFile({
+          id: vaultId,
+          name: file.name,
+          noteRelPath,
+          mode: mode === 'move' ? 'move' : 'copy',
+          absPath
+        })
       : await window.api.vault.importFile({
           id: vaultId,
           name: file.name,
+          noteRelPath,
           data: new Uint8Array(await file.arrayBuffer())
         })
   if (!res.ok) throw new Error(res.error.message)
-  return res.data
+  return vaultMediaUrl(vaultId, res.data.relPath)
 }

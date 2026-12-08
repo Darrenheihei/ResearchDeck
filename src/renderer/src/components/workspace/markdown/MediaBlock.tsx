@@ -21,10 +21,13 @@ import {
   mediaRef,
   mediaWidth,
   parseMediaAlt,
+  unsupportedDropMessage,
+  unsupportedDropNames,
   type MediaAlign,
   type MediaDrop,
   vaultMediaUrl
 } from './media'
+import { useToast } from '../../../state/ToastContext'
 
 /**
  * Image and video blocks, replacing BlockNote's defaults under the same type
@@ -101,6 +104,11 @@ interface SideMenuDrag {
 /** The narrowest a media can be dragged to, in pixels. */
 const MIN_MEDIA_WIDTH = 64
 
+/** Why a file cannot go into a media block of the other kind. */
+function wrongKindMessage(name: string, kind: 'image' | 'video'): string {
+  return `Can’t embed "${name}" here — this block holds ${kind === 'image' ? 'images' : 'videos'}.`
+}
+
 function MediaView({
   block,
   editor,
@@ -111,6 +119,7 @@ function MediaView({
   kind: MediaKind
 }): React.JSX.Element {
   const { active } = useVault()
+  const toast = useToast()
   const { url, caption } = block.props
   const width = mediaWidth(block)
   const align = mediaAlign(block)
@@ -188,8 +197,16 @@ function MediaView({
         window.addEventListener('pointerup', onUp, true)
       },
       embed: (drop: MediaDrop) => {
+        const name =
+          drop.source === 'vault'
+            ? drop.relPath.slice(drop.relPath.lastIndexOf('/') + 1)
+            : drop.file.name
+        if (active === null) return
         // Only media of the block's kind.
-        if (active === null || drop.kind !== kind) return
+        if (drop.kind !== kind) {
+          toast.push('error', wrongKindMessage(name, kind))
+          return
+        }
         void (async () => {
           try {
             // A vault file is referenced where it is; an OS file is stored
@@ -199,14 +216,14 @@ function MediaView({
               drop.source === 'vault'
                 ? vaultMediaUrl(active.vault.id, drop.relPath)
                 : await editor.uploadFile?.(drop.file, block.id)
-            if (typeof url !== 'string') return
-            const name =
-              drop.source === 'vault'
-                ? drop.relPath.slice(drop.relPath.lastIndexOf('/') + 1)
-                : drop.file.name
+            if (typeof url !== 'string' || url === '') return // declined: the card stays
             editor.updateBlock({ id: block.id }, { props: { url, name } })
           } catch (err) {
             console.error('[media] Failed to embed the dropped file:', err)
+            toast.push(
+              'error',
+              `Could not embed "${name}": ${err instanceof Error ? err.message : String(err)}`
+            )
           }
         })()
       }
@@ -340,12 +357,16 @@ function MediaView({
         unhighlight()
         return
       }
+      const unsupported = e.dataTransfer === null ? [] : unsupportedDropNames(e.dataTransfer)
       const drops = e.dataTransfer === null ? [] : mediaDrops(e.dataTransfer)
-      if (drops.length === 0) return
+      if (unsupported.length === 0 && drops.length === 0) return
+      // Nothing else may touch it: the editor's own drop handler would add a
+      // neighbouring block (its generic file block takes any file).
       e.preventDefault()
       e.stopPropagation()
       unhighlight()
       dismissDropCursor(el)
+      if (unsupported.length > 0) toast.push('error', unsupportedDropMessage(unsupported))
       for (const drop of drops) actionsRef.current.embed(drop)
     }
     const onDragEnd = (): void => unhighlight()
@@ -358,7 +379,7 @@ function MediaView({
       window.removeEventListener('drop', onDrop, true)
       window.removeEventListener('dragend', onDragEnd, true)
     }
-  }, [])
+  }, [toast])
 
   // The caption textarea starts as tall as its text, and follows resizes,
   // since how much it wraps depends on the block's width.
@@ -394,6 +415,9 @@ function MediaView({
             const picked = file === undefined ? null : mediaKindFor(file)
             if (file !== undefined && picked !== null) {
               actionsRef.current.embed({ source: 'file', file, kind: picked })
+            } else if (file !== undefined) {
+              // The dialog filters by the block's kind, but that can be overridden.
+              toast.push('error', wrongKindMessage(file.name, kind))
             }
             e.target.value = ''
           }}
