@@ -1004,6 +1004,12 @@ function PdfBody({
     setSearchOpen(false)
   }, [clearSearchHighlights])
 
+  /** The page a search opened on (with a selection): its first match from
+   * there is the one shown first, not the document's first. One run only. */
+  const searchStartPageRef = useRef<number | undefined>(undefined)
+  /** Set once `openSearch` is defined below (it needs `runSearch`). */
+  const openSearchRef = useRef<() => void>(() => {})
+
   // Zoom + search shortcuts: ⌘/Ctrl +/−/0/F and Escape (the app menu has no
   // matching accelerators, so these reach the renderer and stay scoped to the
   // open PDF).
@@ -1017,12 +1023,7 @@ function PdfBody({
       if (!(e.metaKey || e.ctrlKey)) return
       if (e.key === 'f') {
         e.preventDefault()
-        // The user's search takes over from a citation's silent highlight.
-        silentHighlightRef.current = ''
-        searchOpenRef.current = true
-        setSearchOpen(true)
-        searchInputRef.current?.focus()
-        searchInputRef.current?.select()
+        openSearchRef.current()
         return
       }
       const target = e.target as HTMLElement | null
@@ -1372,8 +1373,15 @@ function PdfBody({
       if (!results || token !== searchTokenRef.current) return
       matchesRef.current = results
       applySearchHighlights()
-      if (results.length) goToMatch(0)
-      else setMatchInfo({ total: 0, current: 0 })
+      if (results.length) {
+        // A search opened on a selection starts at the first match from the
+        // page the selection was made on; any other, at the document's first.
+        const from = searchStartPageRef.current
+        searchStartPageRef.current = undefined
+        const at =
+          from === undefined ? -1 : results.findIndex((m) => (m.pieces[0]?.page ?? 1) >= from)
+        goToMatch(at === -1 ? 0 : at)
+      } else setMatchInfo({ total: 0, current: 0 })
     },
     [doc, scan, goToMatch, applySearchHighlights]
   )
@@ -1384,6 +1392,37 @@ function PdfBody({
     const timer = setTimeout(() => void runSearch(searchQuery), 250)
     return () => clearTimeout(timer)
   }, [searchQuery, searchOpen, runSearch])
+
+  // Opens the search bar (⌘F, or the toolbar button). Text selected on the
+  // page at that moment becomes the query — rebuilt as a copy rebuilds it, so
+  // line breaks and hyphenation read as the reader sees them — and the search
+  // starts at the first match from the page the selection was made on. The
+  // user's search takes over from a citation's silent highlight.
+  const openSearch = useCallback((): void => {
+    silentHighlightRef.current = ''
+    searchOpenRef.current = true
+    const scroller = scrollerRef.current
+    const sel = document.getSelection()
+    if (scroller && sel && !sel.isCollapsed && sel.rangeCount > 0) {
+      const text = buildSelectionText(sel, scroller)
+      if (text !== null && text.trim() !== '') {
+        const query = text.trim()
+        searchStartPageRef.current = page
+        // An unchanged query fires no live search: run it now, so the start
+        // page applies (and is not left for a later run).
+        if (query === searchQueryRef.current) void runSearch(query)
+        else setSearchQuery(query)
+      }
+    }
+    setSearchOpen(true)
+    // The input shows with the bar: focus it on the next frame, its text
+    // selected so typing replaces it.
+    requestAnimationFrame(() => {
+      searchInputRef.current?.focus()
+      searchInputRef.current?.select()
+    })
+  }, [page, runSearch])
+  openSearchRef.current = openSearch
 
   // Paragraph-aware copy: rebuild flowing text from the selected text-layer
   // spans (the browser default emits one line per span). Selections outside
@@ -1671,12 +1710,7 @@ function PdfBody({
           type="button"
           className={`${btnIcon} absolute right-2`}
           title="Search in PDF (⌘F)"
-          onClick={() => {
-            // The user's search takes over from a citation's silent highlight.
-            silentHighlightRef.current = ''
-            searchOpenRef.current = true
-            setSearchOpen(true)
-          }}
+          onClick={openSearch}
         >
           <SearchIcon className="h-4 w-4" />
         </button>
