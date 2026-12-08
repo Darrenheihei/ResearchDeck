@@ -2,6 +2,7 @@ import { createContext, useCallback, useContext, useEffect, useRef, useState } f
 import type { ReactNode } from 'react'
 import type { SessionTab, Theme, VaultSession, VaultSummary, VaultTree } from '@shared/types'
 import { vaultClient } from '@renderer/lib/vaultClient'
+import { baseName } from '../lib/ui'
 import { useToast } from './ToastContext'
 
 export interface ActiveVault {
@@ -29,6 +30,19 @@ interface VaultContextValue {
   closeTab(tabId: string): void
   activateTab(tabId: string): void
   refreshTree(): Promise<void>
+  /** Moves a file or folder (by path) into the folder at `dirRelPath` ('' =
+   * the vault root), keeping its name; tabs open on it follow it. */
+  /** Moves files and/or folders into the folder at `dirRelPath` ('' = the vault
+   * root), keeping their names; tabs open on them follow. Failures (a name
+   * clash) are reported per item; the rest still move. */
+  moveManyInto(fromRelPaths: string[], dirRelPath: string): Promise<boolean>
+  /** Moves files and/or folders to the Trash; tabs open on them (or inside
+   * them) close. Failures are reported per item. */
+  trashPaths(relPaths: string[]): Promise<boolean>
+  /** Opens a vault file or folder in the system's default app. */
+  openPathExternal(relPath: string): Promise<void>
+  /** Shows a vault file or folder in the system's file manager. */
+  revealPath(relPath: string): Promise<void>
 }
 
 const VaultContext = createContext<VaultContextValue | null>(null)
@@ -50,6 +64,11 @@ function applyTheme(theme: Theme): void {
 
 function errorMessage(err: unknown): string {
   return err instanceof Error ? err.message : String(err)
+}
+
+/** Whether `relPath` is `dir` itself or lies inside it. */
+function underPath(relPath: string, dir: string): boolean {
+  return relPath === dir || relPath.startsWith(`${dir}/`)
 }
 
 export function VaultProvider({ children }: { children: ReactNode }): React.JSX.Element {
@@ -312,6 +331,107 @@ export function VaultProvider({ children }: { children: ReactNode }): React.JSX.
     }
   }, [active, toast])
 
+  const moveManyInto = useCallback(
+    async (fromRelPaths: string[], dirRelPath: string): Promise<boolean> => {
+      if (!active || fromRelPaths.length === 0) return false
+      // Each moves under its own name; one that can't (a clash) is reported,
+      // the others still move.
+      const moves: { from: string; to: string }[] = []
+      const failures: string[] = []
+      for (const from of fromRelPaths) {
+        const name = baseName(from)
+        const to = dirRelPath === '' ? name : `${dirRelPath}/${name}`
+        if (to === from) continue
+        try {
+          await vaultClient.move(active.vault.id, from, to)
+          moves.push({ from, to })
+        } catch (err) {
+          failures.push(`Could not move “${name}”: ${errorMessage(err)}`)
+        }
+      }
+      if (moves.length > 0) {
+        // Tabs open on a moved file — or on anything inside a moved folder —
+        // follow it to the new path.
+        mutateSession((session) => ({
+          ...session,
+          tabs: session.tabs.map((t) => {
+            let relPath = t.relPath
+            for (const { from, to } of moves) {
+              if (relPath === from || relPath.startsWith(`${from}/`)) {
+                relPath = to + relPath.slice(from.length)
+              }
+            }
+            return relPath === t.relPath ? t : { ...t, relPath }
+          })
+        }))
+        await refreshTree()
+      }
+      // A successful move is its own feedback (the row is where it was
+      // dropped); only failures are announced.
+      for (const failure of failures) toast.push('error', failure)
+      return failures.length === 0
+    },
+    [active, mutateSession, refreshTree, toast]
+  )
+
+  const trashPaths = useCallback(
+    async (relPaths: string[]): Promise<boolean> => {
+      if (!active || relPaths.length === 0) return false
+      const removed: string[] = []
+      const failures: string[] = []
+      for (const relPath of relPaths) {
+        try {
+          await vaultClient.trash(active.vault.id, relPath)
+          removed.push(relPath)
+        } catch (err) {
+          failures.push(`Could not delete “${baseName(relPath)}”: ${errorMessage(err)}`)
+        }
+      }
+      if (removed.length > 0) {
+        // Tabs open on a deleted file — or inside a deleted folder — go with
+        // it; the active one yields to its neighbor, as a closed tab does.
+        mutateSession((session) => {
+          const tabs = session.tabs.filter((t) => !removed.some((d) => underPath(t.relPath, d)))
+          let activeTabId = session.activeTabId
+          if (!tabs.some((t) => t.id === activeTabId)) {
+            const index = session.tabs.findIndex((t) => t.id === session.activeTabId)
+            const neighbor = tabs[Math.min(index, tabs.length - 1)]
+            activeTabId = neighbor ? neighbor.id : null
+          }
+          return { ...session, tabs, activeTabId }
+        })
+        await refreshTree()
+      }
+      // A successful delete is its own feedback (the row is gone); only
+      // failures are announced.
+      for (const failure of failures) toast.push('error', failure)
+      return failures.length === 0
+    },
+    [active, mutateSession, refreshTree, toast]
+  )
+
+  const openPathExternal = useCallback(
+    async (relPath: string): Promise<void> => {
+      if (!active) return
+      try {
+        await vaultClient.openPath(active.vault.id, relPath)
+      } catch (err) {
+        toast.push('error', `Could not open “${baseName(relPath)}”: ${errorMessage(err)}`)
+      }
+    },
+    [active, toast]
+  )
+
+  const revealPath = useCallback(
+    async (relPath: string): Promise<void> => {
+      if (!active) return
+      const res = await window.api.vault.revealPath({ absPath: `${active.vault.path}/${relPath}` })
+      if (!res.ok)
+        toast.push('error', `Could not show “${baseName(relPath)}”: ${res.error.message}`)
+    },
+    [active, toast]
+  )
+
   const value: VaultContextValue = {
     ready,
     vaults,
@@ -330,7 +450,11 @@ export function VaultProvider({ children }: { children: ReactNode }): React.JSX.
     reorderTab,
     closeTab,
     activateTab,
-    refreshTree
+    refreshTree,
+    moveManyInto,
+    trashPaths,
+    openPathExternal,
+    revealPath
   }
 
   return <VaultContext.Provider value={value}>{children}</VaultContext.Provider>
