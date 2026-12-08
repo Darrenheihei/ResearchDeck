@@ -23,7 +23,7 @@ import {
   saveSessionForVault
 } from './storage/vaultManager'
 import { scanVaultTree } from './fs/treeScanner'
-import { readRegistry } from './storage/vaultRegistry'
+import { readRegistry, type RegistryVault } from './storage/vaultRegistry'
 
 function ok<T>(data: T): Result<T> {
   return { ok: true, data }
@@ -168,6 +168,32 @@ async function moveFile(source: string, target: string): Promise<void> {
   }
 }
 
+/** A reference's location before touching the file system: a URI (a web page,
+ * `mailto:`, … — never resolved against the vault folder), or a path —
+ * absolute, `~`-relative, or relative to the vault root, which must then stay
+ * inside it. A single letter before the colon is a Windows drive, not a
+ * scheme; a protocol-relative `//host/…` link is a web page. */
+async function locateRef(
+  vault: RegistryVault,
+  ref: string
+): Promise<{ kind: 'url'; url: string } | { kind: 'path'; root: string; candidate: string }> {
+  if (/^(?![a-zA-Z]:)[a-zA-Z][a-zA-Z0-9+.-]*:/.test(ref) || ref.startsWith('//')) {
+    return { kind: 'url', url: ref.startsWith('//') ? `https:${ref}` : ref }
+  }
+  const root = resolve(vault.path)
+  const looksAbsolute = /^([a-zA-Z]:[\\/]|~|\/)/.test(ref)
+  let candidate: string
+  if (looksAbsolute) {
+    candidate = resolve(ref.startsWith('~') ? homedir() + ref.slice(1) : ref)
+  } else {
+    candidate = resolve(root, ref.replace(/\\/g, '/'))
+    if (!candidate.startsWith(root + sep)) {
+      throw new VaultOpError('INVALID_INPUT', 'Path escapes the vault root.')
+    }
+  }
+  return { kind: 'path', root, candidate }
+}
+
 export function registerIpcHandlers(): void {
   ipcMain.handle('app:getSettings', () => wrap(readSettings))
 
@@ -288,38 +314,50 @@ export function registerIpcHandlers(): void {
       const registry = await readRegistry()
       const vault = registry.vaults.find((v) => v.id === id)
       if (!vault) throw new VaultOpError('NOT_REGISTERED', 'Vault not found.')
-      // A single letter before the colon is a Windows drive, not a scheme; a
-      // protocol-relative `//host/…` link is a web page.
-      if (/^(?![a-zA-Z]:)[a-zA-Z][a-zA-Z0-9+.-]*:/.test(ref) || ref.startsWith('//')) {
-        return { kind: 'url', url: ref.startsWith('//') ? `https:${ref}` : ref }
-      }
-      const root = resolve(vault.path)
-      const looksAbsolute = /^([a-zA-Z]:[\\/]|~|\/)/.test(ref)
-      let candidate: string
-      if (looksAbsolute) {
-        candidate = resolve(ref.startsWith('~') ? homedir() + ref.slice(1) : ref)
-      } else {
-        candidate = resolve(root, ref.replace(/\\/g, '/'))
-        if (!candidate.startsWith(root + sep))
-          throw new VaultOpError('INVALID_INPUT', 'Path escapes the vault root.')
-      }
+      const located = await locateRef(vault, ref)
+      if (located.kind === 'url') return { kind: 'url', url: located.url }
       let isFile: boolean
       try {
-        isFile = (await fsp.stat(candidate)).isFile()
+        isFile = (await fsp.stat(located.candidate)).isFile()
       } catch {
         isFile = false
       }
       // Explicit containment check: does the existing file live inside the
       // vault folder? (Not merely whether the path string looked absolute.)
-      const isPdf = candidate.toLowerCase().endsWith('.pdf')
-      if (isFile && candidate.startsWith(root + sep)) {
-        const relPath = relative(root, candidate).split(sep).join('/')
+      const isPdf = located.candidate.toLowerCase().endsWith('.pdf')
+      if (isFile && located.candidate.startsWith(located.root + sep)) {
+        const relPath = relative(located.root, located.candidate).split(sep).join('/')
         return isPdf ? { kind: 'vault', relPath } : { kind: 'not-pdf', relPath }
       }
       if (!isFile) return { kind: 'missing' }
       return isPdf
-        ? { kind: 'external', absPath: candidate }
-        : { kind: 'not-pdf', absPath: candidate }
+        ? { kind: 'external', absPath: located.candidate }
+        : { kind: 'not-pdf', absPath: located.candidate }
+    })
+  )
+
+  // Where a link in a note points, for the context menu on such a link in the
+  // editor (MarkdownViewer): a file or folder inside the vault, an existing
+  // path outside it, a URI, or nothing — located as a reference is (above),
+  // with folders counted.
+  ipcMain.handle('vault:resolveLink', (_event, payload) =>
+    wrap(async () => {
+      const record = asRecord(payload)
+      const id = asString(record, 'id')
+      const ref = asString(record, 'ref')
+      const registry = await readRegistry()
+      const vault = registry.vaults.find((v) => v.id === id)
+      if (!vault) throw new VaultOpError('NOT_REGISTERED', 'Vault not found.')
+      const located = await locateRef(vault, ref)
+      if (located.kind === 'url') return { kind: 'url', url: located.url }
+      const stat = await fsp.stat(located.candidate).catch(() => null)
+      if (stat === null) return { kind: 'missing' }
+      const isDirectory = stat.isDirectory()
+      if (located.candidate.startsWith(located.root + sep)) {
+        const relPath = relative(located.root, located.candidate).split(sep).join('/')
+        return { kind: 'vault', relPath, isDirectory }
+      }
+      return { kind: 'external', absPath: located.candidate, isDirectory }
     })
   )
 
@@ -431,10 +469,11 @@ export function registerIpcHandlers(): void {
     })
   )
 
-  // The file tree's context menu on a file or folder, as a native menu at the
-  // pointer (the renderer's contextmenu handler suppresses the default one).
-  // Everything is done in the renderer — it owns the note editors, the tabs
-  // and the tree — so each choice is sent back to it.
+  // The native file menu at the pointer — on a row of the file tree, or on a
+  // link in the open note (the renderer's contextmenu handlers suppress the
+  // default one). Everything is done in the renderer — it owns the note
+  // editors, the tabs and the tree — so each choice is sent back to it, with
+  // the row and the count the menu was built for.
   ipcMain.handle('app:showFileMenu', (event, payload) =>
     wrap(async () => {
       const record = asRecord(payload)
@@ -450,7 +489,8 @@ export function registerIpcHandlers(): void {
         kind,
         process.platform,
         {
-          onAction: (action) => event.sender.send('app:fileAction', { action, relPath, kind }),
+          onAction: (action) =>
+            event.sender.send('app:fileAction', { action, relPath, kind, selectionCount }),
           onPasteCitation: () => event.sender.send('app:pasteCitation', { relPath, atCaret: false })
         },
         selectionCount

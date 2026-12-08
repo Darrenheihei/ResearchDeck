@@ -458,6 +458,29 @@ function BodyEditor({
     return () => el.removeEventListener('click', onClick, true)
   }, [vaultId, openFile])
 
+  // Right-click on a link to a vault file or folder in the note body: the file
+  // tree's context menu on the link's target (`showLinkMenu`). Web links keep
+  // the editor's usual text menu. Any other link has its default suppressed at
+  // once — Chromium then never asks for a menu, so the text menu never appears
+  // over this one — and a target that doesn't resolve to a vault entry gets no
+  // menu, as a click on it opens nothing. The properties panel does the same
+  // for its own values (`Properties`).
+  useEffect(() => {
+    const el = wrapperRef.current
+    if (el === null) return
+    const onContextMenu = (e: MouseEvent): void => {
+      const target = e.target
+      if (!(target instanceof Element)) return
+      const href = target.closest('a[href]')?.getAttribute('href')?.trim() ?? ''
+      if (href === '' || /^(https?:|mailto:|javascript:|#)/i.test(href)) return
+      e.preventDefault()
+      e.stopPropagation()
+      showLinkMenu(vaultId, linkRefOf(href))
+    }
+    el.addEventListener('contextmenu', onContextMenu, true)
+    return () => el.removeEventListener('contextmenu', onContextMenu, true)
+  }, [vaultId])
+
   // ⌘-hover preview over a citation — an inline `[^n]` marker (its target
   // read from the reference entry) or a reference link into a vault PDF.
   // Opens while hovering with ⌘ held (either press order), then stays open
@@ -963,6 +986,60 @@ function isPdfKey(key: string): boolean {
 
 function isUrlValue(value: string): boolean {
   return /^https?:\/\//i.test(value.trim())
+}
+
+/** Where a link in a note points, as a click on it takes it: the destination
+ * without its hash (`#page=3`). */
+function linkRefOf(href: string): string {
+  return parseLinkTarget(href)?.ref ?? href
+}
+
+/** The file menu on a link's target (a right-click in the note body or in the
+ * properties panel): the target is resolved as a click resolves it, and a
+ * vault file or folder gets the tree's menu — Open, Open in default app, Show
+ * in Finder, Delete — carried out by the tree's menu handler. Anything else
+ * (a web page, a path outside the vault, nothing found) gets no menu. */
+function showLinkMenu(vaultId: string, ref: string): void {
+  void window.api.vault
+    .resolveLink({ id: vaultId, ref })
+    .then((res) => {
+      if (!res.ok || res.data.kind !== 'vault') return
+      return window.api.app.showFileMenu({
+        relPath: res.data.relPath,
+        kind: res.data.isDirectory ? 'directory' : 'file'
+      })
+    })
+    .catch((err) => {
+      console.error('[viewer] Failed to open the link menu:', err)
+    })
+}
+
+/** Whether a property value reads as a path to something local — a slash, a
+ * file extension, or Obsidian's `[[target|alias]]` — as opposed to a title, a
+ * name or a category; and if so, what it points at. Null otherwise. */
+function propertyPathRef(text: string): string | null {
+  const t = text.trim()
+  if (t === '') return null
+  const wiki = /^\[\[([^|\]]+)(?:\|[^\]]*)?\]\]$/.exec(t)
+  if (wiki !== null) return linkRefOf(wiki[1].trim())
+  if (!/[/\\]/.test(t) && !/\.[A-Za-z0-9]{1,8}$/.test(t)) return null
+  return linkRefOf(t)
+}
+
+/** The local target under a right-click in the properties panel: a link's
+ * destination (web links excluded — they keep the default), the `PDF`
+ * reference's path, or a value written as a path. Null when there is none. */
+function propertyContextRef(target: Element): string | null {
+  const link = target.closest<HTMLAnchorElement>('a[href]')
+  if (link !== null) {
+    const href = link.getAttribute('href')?.trim() ?? ''
+    if (href === '' || /^(https?:|mailto:|javascript:|#)/i.test(href)) return null
+    return linkRefOf(href)
+  }
+  const reference = target.closest<HTMLElement>('[data-ref]')
+  if (reference !== null) return reference.dataset.ref ?? null
+  const value = target.closest<HTMLElement>('.md-property-value, .md-property-chip')
+  return value === null ? null : propertyPathRef(value.textContent ?? '')
 }
 
 /** Fields rendered as a 5-star rating widget instead of a text value. */
@@ -1686,6 +1763,8 @@ function PropertyRow({
               <button
                 type="button"
                 className="md-property-link md-property-value"
+                // The reference itself, for the panel's right-click menu.
+                data-ref={serialized}
                 title={previewOpen ? undefined : `${serialized} — hold ⌘ to preview`}
                 onMouseEnter={(e) => {
                   cancelHide()
@@ -1795,8 +1874,20 @@ function Properties({
   vaultId: string
 }): React.JSX.Element {
   const entries = Object.entries(data)
+  // Right-click on a value that points at a local file or folder — the `PDF`
+  // reference, a link, or a value written as a path — gets the file tree's
+  // menu on its target, as a link in the body does (`showLinkMenu`). Web
+  // links and plain values keep the default.
+  const onContextMenu = (e: React.MouseEvent<HTMLDivElement>): void => {
+    const target = e.target
+    if (!(target instanceof Element)) return
+    const ref = propertyContextRef(target)
+    if (ref === null) return
+    e.preventDefault()
+    showLinkMenu(vaultId, ref)
+  }
   return (
-    <div className="md-properties">
+    <div className="md-properties" onContextMenu={onContextMenu}>
       {entries.map(([key, value]) => (
         <PropertyRow
           key={key}

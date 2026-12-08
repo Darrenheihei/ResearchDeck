@@ -90,6 +90,16 @@ export type PdfRefResolution =
   | { kind: 'not-pdf'; relPath?: string; absPath?: string }
   | { kind: 'url'; url: string }
 
+/** Where a link in a note points — the context menu on such a link (see
+ * `showFileMenu`) acts on it. A file or folder inside the vault by its
+ * vault-relative path, an existing path outside the vault by its absolute
+ * one; `url` is a URI, `missing` nothing found. */
+export type LinkResolution =
+  | { kind: 'vault'; relPath: string; isDirectory: boolean }
+  | { kind: 'external'; absPath: string; isDirectory: boolean }
+  | { kind: 'url'; url: string }
+  | { kind: 'missing' }
+
 export type VaultErrorCode =
   | 'NOT_FOUND'
   | 'NOT_A_DIRECTORY'
@@ -121,11 +131,15 @@ export interface OpenVaultResult {
   tree: VaultTree
 }
 
-/** A choice from the file tree's context menu, with the row it was made on. */
+/** A choice from a file menu — on a row of the file tree, or on a link in the
+ * open note — with what it was made on: the path, and how many rows the menu
+ * was built for (its Open / Open in default app / Delete act on all of them;
+ * a link's menu is always for one). */
 export interface FileMenuAction {
   action: 'open' | 'openExternal' | 'reveal' | 'delete'
   relPath: string
   kind: 'file' | 'directory'
+  selectionCount: number
 }
 
 export interface ResearchDeckApi {
@@ -140,18 +154,19 @@ export interface ResearchDeckApi {
     /** The system clipboard's text flavors. "Paste as citation" needs the HTML
      * flavor, where the citation payload travels (see shared/citation.ts). */
     readClipboard(): Promise<Result<{ html: string; text: string }>>
-    /** Pop the native context menu of a file or folder in the file tree at the
-     * pointer — Open (in a new tab), Open in default app, Show in Finder,
-     * Delete, and for a markdown file "Paste as citation"; the choices come
-     * back as `onFileAction` / `onPasteCitation`. */
+    /** Pop the native context menu of a file or folder — a row of the file
+     * tree, or the target of a link in the open note — at the pointer: Open
+     * (in a new tab), Open in default app, Show in Finder, Delete, and for a
+     * markdown file "Paste as citation"; the choices come back as
+     * `onFileAction` / `onPasteCitation`. */
     showFileMenu(payload: {
       relPath: string
       kind: 'file' | 'directory'
       selectionCount?: number
     }): Promise<Result<null>>
-    /** A choice from the file tree's context menu, done in the renderer (it
-     * owns the tabs and the tree): `open` opens the file in a new tab (a
-     * folder expands in the tree), `openExternal` hands it to the default app. */
+    /** A choice from a file menu, done in the renderer (it owns the tabs and
+     * the tree): `open` opens the file in a new tab (a folder expands in the
+     * tree), `openExternal` hands it to the default app. */
     onFileAction(callback: (payload: FileMenuAction) => void): () => void
     /** The note editor currently open, so the native text context menu can
      * offer "Paste as citation" (inserted at the caret); `null` clears it. */
@@ -201,6 +216,10 @@ export interface ResearchDeckApi {
      * URL, once it is checked to be an existing regular file. */
     referenceFile(payload: { absPath: string }): Promise<Result<{ fileUrl: string }>>
     resolvePdfRef(payload: { id: string; ref: string }): Promise<Result<PdfRefResolution>>
+    /** Where a link in a note points: a vault file or folder, an external
+     * path, a URI, or nothing — resolved the way `resolvePdfRef` resolves a
+     * reference, with folders counted. */
+    resolveLink(payload: { id: string; ref: string }): Promise<Result<LinkResolution>>
     revealPath(payload: { absPath: string }): Promise<Result<null>>
   }
 }

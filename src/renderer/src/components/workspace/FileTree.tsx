@@ -574,15 +574,19 @@ export function FileTree({
     [selectedNow]
   )
 
-  // What the menu chose: files open in new tabs, folders expand; the rest go
-  // to the vault context, which owns the tabs and reports failures. The fixed
-  // Research Papers root is never moved or deleted in bulk.
+  // What a file menu chose — one opened on a row of this tree, or on a link in
+  // the open note (MarkdownViewer, which resolves the link and asks for the
+  // same menu): files open in new tabs, folders expand; the rest goes to the
+  // vault context, which owns the tabs and reports failures. Open / Open in
+  // default app / Delete cover what the menu was built for (`selectionCount`):
+  // the whole selection when the row is part of one, a link's target alone.
+  // The fixed Research Papers root is never moved or deleted in bulk.
   useEffect(
     () =>
-      window.api.app.onFileAction(({ action, relPath }) => {
+      window.api.app.onFileAction(({ action, relPath, selectionCount }) => {
         const selection = selectedRef.current
         const targets =
-          selection.size > 1 && selection.has(relPath)
+          selectionCount > 1 && selection.has(relPath)
             ? [...selection].filter((p) => p !== RESEARCH_PAPERS_DIR)
             : [relPath]
         if (action === 'open') {
