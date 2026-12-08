@@ -23,7 +23,12 @@ import {
   saveSessionForVault
 } from './storage/vaultManager'
 import { scanVaultTree } from './fs/treeScanner'
+import { VaultWatcher } from './fs/vaultWatcher'
 import { readRegistry, type RegistryVault } from './storage/vaultRegistry'
+
+/** The vault being watched so its tree follows the disk — the one last opened
+ * (see `vault:open`). */
+let vaultWatcher: VaultWatcher | null = null
 
 function ok<T>(data: T): Result<T> {
   return { ok: true, data }
@@ -545,7 +550,19 @@ export function registerIpcHandlers(): void {
   )
 
   ipcMain.handle('vault:open', (_event, payload) =>
-    wrap(async () => openVault(asString(asRecord(payload), 'id')))
+    wrap(async () => {
+      const opened = await openVault(asString(asRecord(payload), 'id'))
+      // From here on the tree follows the disk: one watcher, for the vault
+      // just opened, replacing the previous one. Every rescanned tree goes to
+      // all windows; the renderer keeps the ones for its active vault.
+      vaultWatcher?.dispose()
+      vaultWatcher = new VaultWatcher(opened.vault.id, opened.vault.path, opened.tree, (change) => {
+        for (const win of BrowserWindow.getAllWindows()) {
+          if (!win.isDestroyed()) win.webContents.send('vault:treeChanged', change)
+        }
+      })
+      return opened
+    })
   )
 
   ipcMain.handle('vault:rename', (_event, payload) =>
@@ -559,7 +576,14 @@ export function registerIpcHandlers(): void {
     wrap(async () => {
       const record = asRecord(payload)
       const deleteFromDisk = record.deleteFromDisk === true
-      return removeVault(asString(record, 'id'), deleteFromDisk)
+      const id = asString(record, 'id')
+      const removed = await removeVault(id, deleteFromDisk)
+      // Its folder may be gone: nothing left to watch.
+      if (vaultWatcher !== null && vaultWatcher.id === id) {
+        vaultWatcher.dispose()
+        vaultWatcher = null
+      }
+      return removed
     })
   )
 

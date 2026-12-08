@@ -6,8 +6,14 @@
 export interface MarkdownHost {
   vaultId: string
   relPath: string
-  /** Re-read and re-render the current file. */
+  /** Re-read the file and re-render the properties panel. The body editor
+   * stays mounted (its caret and scroll with it): data types that changed the
+   * file update the editor themselves. */
   reload: () => void
+  /** Re-read the file and remount the body editor with what is on disk — for
+   * a change made outside the app while the note is open (VaultContext, on a
+   * watcher event); only called when the editor has no unsaved edits. */
+  reloadBody: () => void
 }
 
 let host: MarkdownHost | null = null

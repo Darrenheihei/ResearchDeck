@@ -60,7 +60,12 @@ import type { ImportMode, PdfRefResolution } from '@shared/types'
 import { updateBody } from '../../lib/vaultClient'
 import { btnIcon, revealablePath } from '../../lib/ui'
 import { ChevronDownIcon, ChevronUpIcon, XIcon } from '../icons'
-import { registerBodyEditor } from './markdown/editorRegistry'
+import {
+  forgetNote,
+  markNoteSaved,
+  registerBodyEditor,
+  setNoteDirty
+} from './markdown/editorRegistry'
 import { PdfPreviewPopover } from './PdfPreviewPopover'
 import {
   clearSearchHighlights,
@@ -85,6 +90,9 @@ interface LoadState {
   frontmatter: FrontmatterData
   content?: string
   error?: string
+  /** The body editor's key: changes only when the content was reloaded for a
+   * change on disk (see `reloadBody`), so that — and only that — remounts it. */
+  bodyKey: number
 }
 
 function serializePropertyValue(value: FrontmatterValue): string {
@@ -475,15 +483,26 @@ function BodyEditor({
     try {
       const markdown = await calloutsToMarkdown(editor)
       const ok = await updateBody(vaultId, relPath, `${markdown}\n`)
-      if (!ok) console.error('[viewer] Failed to save the note body.')
+      if (!ok) {
+        console.error('[viewer] Failed to save the note body.')
+        dirtyRef.current = true
+        setNoteDirty(relPath, true)
+        return
+      }
+      // Saved: the tree sync compares the file on disk with this body when a
+      // change is reported for the note — our own write reads back the same.
+      markNoteSaved(relPath, markdown)
+      setNoteDirty(relPath, false)
     } catch (err) {
       console.error('[viewer] Failed to save the note body:', err)
       dirtyRef.current = true
+      setNoteDirty(relPath, true)
     }
   }
 
   const scheduleSave = (): void => {
     dirtyRef.current = true
+    setNoteDirty(relPath, true)
     if (saveTimerRef.current !== null) window.clearTimeout(saveTimerRef.current)
     saveTimerRef.current = window.setTimeout(() => {
       saveTimerRef.current = null
@@ -525,6 +544,7 @@ function BodyEditor({
     void window.api.app.setCitationPasteTarget({ relPath })
     return () => {
       registerBodyEditor(relPath, null)
+      forgetNote(relPath)
       void window.api.app.setCitationPasteTarget(null)
     }
   }, [editor, relPath])
@@ -2123,6 +2143,16 @@ export function MarkdownViewer({
   const [state, setState] = useState<LoadState | null>(null)
   const [version, setVersion] = useState(0)
   const reload = useCallback((): void => setVersion((v) => v + 1), [])
+  // Set by `reloadBody`: the load that follows remounts the body editor, keyed
+  // on the version its content came with — so the remount happens when the new
+  // content is in hand, not when the reload starts (a plain `reload` keeps the
+  // editor mounted: its content is fixed at mount, and data types that changed
+  // the file update it themselves).
+  const remountBodyRef = useRef(false)
+  const reloadBody = useCallback((): void => {
+    remountBodyRef.current = true
+    setVersion((v) => v + 1)
+  }, [])
   const [savingKey, setSavingKey] = useState<string | null>(null)
   // Persists an edited property back into the frontmatter block on disk.
   const commitProperty = useCallback(
@@ -2183,18 +2213,36 @@ export function MarkdownViewer({
   }
 
   useEffect(() => {
-    setMarkdownHost({ vaultId, relPath, reload })
+    setMarkdownHost({ vaultId, relPath, reload, reloadBody })
     return () => setMarkdownHost(null)
-  }, [vaultId, relPath, reload])
+  }, [vaultId, relPath, reload, reloadBody])
 
   useEffect(() => {
     let cancelled = false
+    // The body editor's key for what this load produces, settled once the load
+    // completes: a new one when the load was asked for by `reloadBody` (the
+    // file changed on disk — remount with the new content), else the one in
+    // place (a plain reload keeps the editor mounted).
+    let loadedKey: number | null = null
+    const settleKey = (): void => {
+      if (!remountBodyRef.current) return
+      remountBodyRef.current = false
+      loadedKey = version
+    }
+    const keyFor = (previous: LoadState | null): number =>
+      loadedKey ?? (previous !== null && previous.relPath === relPath ? previous.bodyKey : 0)
     const load = async (): Promise<void> => {
       try {
         const res = await window.api.vault.readFile({ id: vaultId, relPath })
         if (cancelled) return
         if (!res.ok) {
-          setState({ relPath, frontmatter: {}, error: res.error.message })
+          settleKey()
+          setState((prev) => ({
+            relPath,
+            frontmatter: {},
+            error: res.error.message,
+            bodyKey: keyFor(prev)
+          }))
           return
         }
         if (cancelled) return
@@ -2210,14 +2258,21 @@ export function MarkdownViewer({
           console.error('[properties] Failed to normalize list syntax:', err)
         }
         const { data, body } = parseFrontmatter(text)
-        setState({ relPath, frontmatter: data, content: body })
+        // The body as it is on disk now is the baseline for the tree sync: a
+        // change reported for this file reloads the note when the disk body
+        // no longer matches what was last loaded or saved (VaultContext).
+        markNoteSaved(relPath, body)
+        settleKey()
+        setState((prev) => ({ relPath, frontmatter: data, content: body, bodyKey: keyFor(prev) }))
       } catch (err) {
         if (cancelled) return
-        setState({
+        settleKey()
+        setState((prev) => ({
           relPath,
           frontmatter: {},
-          error: err instanceof Error ? err.message : String(err)
-        })
+          error: err instanceof Error ? err.message : String(err),
+          bodyKey: keyFor(prev)
+        }))
       }
     }
     void load()
@@ -2258,7 +2313,7 @@ export function MarkdownViewer({
             />
           )}
           <BodyEditor
-            key={relPath}
+            key={`${relPath}:${current.bodyKey}`}
             vaultId={vaultId}
             relPath={relPath}
             initial={current.content ?? ''}

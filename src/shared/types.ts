@@ -59,6 +59,16 @@ export interface VaultTree {
   truncated: boolean
 }
 
+/** A rescanned tree pushed to the renderer by the vault watcher
+ * (main/fs/vaultWatcher.ts) after the folder changed on disk, with the
+ * vault-relative paths whose events led to the rescan — an open note among
+ * them reloads (unless it has unsaved edits). */
+export interface TreeChange {
+  id: string
+  tree: VaultTree
+  changed: string[]
+}
+
 /** Dedicated per-vault folder where research paper PDFs live. */
 export const RESEARCH_PAPERS_DIR = 'Research Papers'
 
@@ -189,6 +199,10 @@ export interface ResearchDeckApi {
     revealInFileManager(payload: { id: string }): Promise<Result<null>>
     saveSession(payload: { id: string; session: VaultSession }): Promise<Result<null>>
     readTree(payload: { id: string }): Promise<Result<VaultTree>>
+    /** The tree of the open vault, rescanned by the main process after the
+     * folder changed on disk (see `TreeChange`): the file tree follows
+     * Finder, other editors and sync clients without a manual refresh. */
+    onTreeChanged(callback: (change: TreeChange) => void): () => void
     /** Moves (or renames) a file or folder to the full vault-relative path
      * `to`, which must be free — a drag in the file tree. */
     move(payload: { id: string; from: string; to: string }): Promise<Result<{ relPath: string }>>

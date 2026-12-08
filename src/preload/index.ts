@@ -1,6 +1,6 @@
 import { contextBridge, ipcRenderer, webUtils } from 'electron'
 import { electronAPI } from '@electron-toolkit/preload'
-import type { FileMenuAction, ResearchDeckApi } from '@shared/types'
+import type { FileMenuAction, ResearchDeckApi, TreeChange } from '@shared/types'
 
 // Custom APIs for renderer
 const api: ResearchDeckApi = {
@@ -41,6 +41,11 @@ const api: ResearchDeckApi = {
     revealInFileManager: (payload) => ipcRenderer.invoke('vault:revealInFileManager', payload),
     saveSession: (payload) => ipcRenderer.invoke('vault:saveSession', payload),
     readTree: (payload) => ipcRenderer.invoke('vault:readTree', payload),
+    onTreeChanged: (callback) => {
+      const listener = (_event, change: TreeChange): void => callback(change)
+      ipcRenderer.on('vault:treeChanged', listener)
+      return () => ipcRenderer.removeListener('vault:treeChanged', listener)
+    },
     move: (payload) => ipcRenderer.invoke('vault:move', payload),
     openPath: (payload) => ipcRenderer.invoke('vault:openPath', payload),
     trash: (payload) => ipcRenderer.invoke('vault:trash', payload),
