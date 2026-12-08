@@ -182,6 +182,17 @@ body {
   background: rgba(249, 115, 22, 0.45);
 }
 
+/* Note search matches: document ranges painted through the CSS Custom
+   Highlight API (markdown/search.ts) — the PDF search's yellow, the current
+   one orange. A ::highlight rule takes only `color` and `background-color`. */
+::highlight(rd-search-match) {
+  background-color: rgba(250, 204, 21, 0.4);
+}
+
+::highlight(rd-search-match-active) {
+  background-color: rgba(249, 115, 22, 0.5);
+}
+
 /* PDF text selection: per-line overlays painted from the selection's client
    rects, with neighbouring lines split at their midpoint so the strips abut
    without overlapping — one clean block of highlight (no alpha stacking). */

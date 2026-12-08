@@ -58,9 +58,19 @@ import type { FrontmatterData, FrontmatterValue } from './markdown/frontmatter'
 import { DatePicker } from './markdown/DatePicker'
 import type { ImportMode, PdfRefResolution } from '@shared/types'
 import { updateBody } from '../../lib/vaultClient'
-import { revealablePath } from '../../lib/ui'
+import { btnIcon, revealablePath } from '../../lib/ui'
+import { ChevronDownIcon, ChevronUpIcon, XIcon } from '../icons'
 import { registerBodyEditor } from './markdown/editorRegistry'
 import { PdfPreviewPopover } from './PdfPreviewPopover'
+import {
+  clearSearchHighlights,
+  findMatches,
+  paintSearchHighlights,
+  scrollMatchIntoView,
+  selectedNoteText,
+  selectionStart,
+  type SearchMatch
+} from './markdown/search'
 
 interface MarkdownViewerProps {
   vaultId: string
@@ -297,6 +307,135 @@ function BodyEditor({
       Reflect.deleteProperty(window, '__rdEditor')
     }
   }, [editor])
+
+  // ⌘/Ctrl-F finds text in the note (the app menu has no such accelerator, so
+  // the key reaches the renderer): the text selected at that moment — e.g.
+  // dragged over with the right button — becomes the query, and the search
+  // starts at the first match from the selection. The matches are painted
+  // over the text (markdown/search.ts); Enter / ⇧Enter step through them,
+  // Escape closes. A bar like the PDF's.
+  const [searchOpen, setSearchOpen] = useState(false)
+  const [searchQuery, setSearchQuery] = useState('')
+  const [searchMatches, setSearchMatches] = useState<SearchMatch[]>([])
+  const [searchIndex, setSearchIndex] = useState(0)
+  const searchInputRef = useRef<HTMLInputElement | null>(null)
+  // Mirrors for the handlers that run between renders (the key listener, the
+  // editor's onChange).
+  const searchOpenRef = useRef(false)
+  const searchQueryRef = useRef('')
+  const searchIndexRef = useRef(0)
+  // Where a search starts: the selection when it was opened.
+  const searchFromRef = useRef(0)
+  const searchTimerRef = useRef<number | null>(null)
+
+  const cancelSearchRefresh = useCallback((): void => {
+    if (searchTimerRef.current !== null) window.clearTimeout(searchTimerRef.current)
+    searchTimerRef.current = null
+  }, [])
+
+  // Finds the query and shows the matches. `keepIndex`: after an edit, the
+  // current match stays the current one (as far as there are matches);
+  // otherwise the search starts at the first match from where it was opened
+  // (the selected text's own occurrence) — for that one run only, so editing
+  // the query then starts from the top, as any find bar does.
+  const runSearch = useCallback(
+    (query: string, keepIndex: boolean): void => {
+      const found = query === '' ? [] : findMatches(editor, query)
+      let index = 0
+      if (found.length > 0) {
+        const at = found.findIndex((match) => match.pos >= searchFromRef.current)
+        index = keepIndex ? Math.min(searchIndexRef.current, found.length - 1) : at === -1 ? 0 : at
+      }
+      searchFromRef.current = 0
+      searchIndexRef.current = index
+      setSearchMatches(found)
+      setSearchIndex(index)
+      paintSearchHighlights(editor, found, index)
+      if (found.length > 0) scrollMatchIntoView(editor, found[index])
+    },
+    [editor]
+  )
+
+  const onSearchInput = (value: string): void => {
+    setSearchQuery(value)
+    searchQueryRef.current = value
+    cancelSearchRefresh()
+    searchTimerRef.current = window.setTimeout(() => {
+      searchTimerRef.current = null
+      if (searchOpenRef.current) runSearch(value, false)
+    }, 200)
+  }
+
+  const openSearch = useCallback((): void => {
+    searchOpenRef.current = true
+    searchFromRef.current = selectionStart(editor)
+    cancelSearchRefresh()
+    const selected = selectedNoteText(editor)
+    if (selected !== '') {
+      setSearchQuery(selected)
+      searchQueryRef.current = selected
+    }
+    setSearchOpen(true)
+    runSearch(searchQueryRef.current, false)
+    // The input mounts with the bar: focus it on the next frame, its text
+    // selected so typing replaces it.
+    requestAnimationFrame(() => {
+      searchInputRef.current?.focus()
+      searchInputRef.current?.select()
+    })
+  }, [editor, runSearch, cancelSearchRefresh])
+
+  const closeSearch = useCallback((): void => {
+    searchOpenRef.current = false
+    cancelSearchRefresh()
+    clearSearchHighlights()
+    setSearchMatches([])
+    setSearchIndex(0)
+    setSearchOpen(false)
+  }, [cancelSearchRefresh])
+
+  const goToMatch = (index: number): void => {
+    const total = searchMatches.length
+    if (total === 0) return
+    const next = ((index % total) + total) % total
+    searchIndexRef.current = next
+    setSearchIndex(next)
+    paintSearchHighlights(editor, searchMatches, next)
+    scrollMatchIntoView(editor, searchMatches[next])
+  }
+
+  // ⌘/Ctrl-F opens the search; Escape closes it (Enter and ⇧Enter are the
+  // input's own).
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent): void => {
+      if (e.key === 'Escape' && searchOpenRef.current) {
+        e.preventDefault()
+        closeSearch()
+        return
+      }
+      if (!(e.metaKey || e.ctrlKey) || e.altKey) return
+      if (e.key.toLowerCase() === 'f') {
+        e.preventDefault()
+        openSearch()
+      }
+    }
+    window.addEventListener('keydown', onKey)
+    return () => window.removeEventListener('keydown', onKey)
+  }, [openSearch, closeSearch])
+
+  // The highlights live in the DOM: they go when the note does.
+  useEffect(() => () => clearSearchHighlights(), [])
+
+  // An edit moves the text under the highlights: find again (debounced),
+  // keeping the current match.
+  const scheduleSearchRefresh = useCallback((): void => {
+    if (!searchOpenRef.current) return
+    cancelSearchRefresh()
+    searchTimerRef.current = window.setTimeout(() => {
+      searchTimerRef.current = null
+      if (searchOpenRef.current) runSearch(searchQueryRef.current, true)
+    }, 300)
+  }, [cancelSearchRefresh, runSearch])
   const saveTimerRef = useRef<number | null>(null)
   const dirtyRef = useRef(false)
   /** Inline citations present after the last change, so a deleted one can be
@@ -899,6 +1038,63 @@ function BodyEditor({
 
   return (
     <div ref={wrapperRef} className="md-wysiwyg-body">
+      {searchOpen && (
+        // Over the note's top-right corner, under the tab strip — where the
+        // PDF's search bar is. Fixed, so it stays put while the note scrolls.
+        <div className="fixed right-3 top-12 z-30 flex items-center gap-1 rounded-lg border border-line bg-surface px-2 py-1.5 shadow-lg">
+          <input
+            ref={searchInputRef}
+            type="text"
+            value={searchQuery}
+            placeholder="Search in note"
+            spellCheck={false}
+            className="w-44 bg-transparent text-sm text-ink outline-none placeholder:text-ink-soft"
+            onChange={(e) => onSearchInput(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === 'Enter') {
+                e.preventDefault()
+                e.stopPropagation()
+                goToMatch(searchIndex + (e.shiftKey ? -1 : 1))
+              } else if (e.key === 'Escape') {
+                e.preventDefault()
+                e.stopPropagation()
+                closeSearch()
+              }
+            }}
+          />
+          <span className="min-w-16 whitespace-nowrap text-center text-xs tabular-nums text-ink-soft">
+            {searchQuery
+              ? searchMatches.length > 0
+                ? `${searchIndex + 1}/${searchMatches.length}`
+                : 'No matches'
+              : ''}
+          </span>
+          <button
+            type="button"
+            className={btnIcon}
+            title="Previous match (Shift+Enter)"
+            onClick={() => goToMatch(searchIndex - 1)}
+          >
+            <ChevronUpIcon className="h-4 w-4" />
+          </button>
+          <button
+            type="button"
+            className={btnIcon}
+            title="Next match (Enter)"
+            onClick={() => goToMatch(searchIndex + 1)}
+          >
+            <ChevronDownIcon className="h-4 w-4" />
+          </button>
+          <button
+            type="button"
+            className={btnIcon}
+            title="Close search (Esc)"
+            onClick={closeSearch}
+          >
+            <XIcon className="h-4 w-4" />
+          </button>
+        </div>
+      )}
       <BlockNoteView
         editor={editor}
         theme={theme}
@@ -921,6 +1117,7 @@ function BodyEditor({
             pruningRef.current = false
           }
           scheduleSave()
+          scheduleSearchRefresh()
         }}
       >
         <EditorFormattingToolbar />
