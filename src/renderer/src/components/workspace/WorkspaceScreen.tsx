@@ -3,12 +3,20 @@ import type { ComponentType } from 'react'
 import type { VaultNode } from '@shared/types'
 import { useVault } from '../../state/VaultContext'
 import { useToast } from '../../state/ToastContext'
-import { baseName, humanSize, isMarkdownFile, isPdfFile } from '../../lib/ui'
+import {
+  baseName,
+  humanSize,
+  isImageFile,
+  isMarkdownFile,
+  isPdfFile,
+  isVideoFile
+} from '../../lib/ui'
 import { forgetScroll, pruneScrollMemory } from '../../lib/scrollMemory'
 import { TabBar } from './TabBar'
 import { FileTree } from './FileTree'
 import { MarkdownViewer } from './MarkdownViewer'
 import { PdfViewer } from './PdfViewer'
+import { MediaViewer } from './MediaViewer'
 import { VaultSwitcher } from './VaultSwitcher'
 import { SettingsScreen } from '../settings/SettingsScreen'
 import { pasteAsCitation } from './markdown/pasteCitation'
@@ -400,7 +408,11 @@ export function WorkspaceScreen({ onManage }: WorkspaceScreenProps): React.JSX.E
           <main
             className={
               settingsOpen ||
-              (activeTab && (isPdfFile(activeTab.relPath) || isMarkdownFile(activeTab.relPath)))
+              (activeTab &&
+                (isPdfFile(activeTab.relPath) ||
+                  isMarkdownFile(activeTab.relPath) ||
+                  isImageFile(activeTab.relPath) ||
+                  isVideoFile(activeTab.relPath)))
                 ? 'selectable min-h-0 flex-1'
                 : 'selectable min-h-0 flex-1 overflow-auto p-8'
             }
@@ -422,6 +434,8 @@ export function WorkspaceScreen({ onManage }: WorkspaceScreenProps): React.JSX.E
                 relPath={activeTab.relPath}
                 tabId={activeTab.id}
               />
+            ) : activeTab && (isImageFile(activeTab.relPath) || isVideoFile(activeTab.relPath)) ? (
+              <MediaViewer vaultId={active.vault.id} relPath={activeTab.relPath} />
             ) : activeTab ? (
               <div className="mx-auto max-w-xl rounded-xl border border-line bg-surface-raised p-6">
                 <div className="flex items-center gap-3">

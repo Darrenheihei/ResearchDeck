@@ -22,6 +22,7 @@
  */
 
 import { ATTACHMENTS_DIR, type ImportMode } from '@shared/types'
+import { isImageFile, isVideoFile } from '../../../lib/ui'
 
 export { ATTACHMENTS_DIR }
 
@@ -33,7 +34,6 @@ const EXTERNAL_URL_RE = /^researchdeck:\/\/external\/(.+)$/
 /** How the file refers to an external file: by its `file://` URL. */
 const FILE_URL_RE = /^file:\/\//i
 const REMOTE_URL_RE = /^(?:https?:|data:|blob:)/i
-const VIDEO_EXT_RE = /\.(mp4|m4v|webm|mov|mkv|ogv)$/i
 
 /** The URL the editor loads a vault file from. */
 export function vaultMediaUrl(vaultId: string, relPath: string): string {
@@ -68,7 +68,7 @@ export function dismissDropCursor(anchor: Element): void {
 
 /** Whether a reference points at a video (by extension, as Obsidian reads it). */
 export function isVideoRef(url: string): boolean {
-  return VIDEO_EXT_RE.test(url.split(/[?#]/)[0])
+  return isVideoFile(url.split(/[?#]/)[0])
 }
 
 /** Horizontal placement of a media block on its line. */
@@ -124,16 +124,14 @@ export function mediaBlockToMarkdown(block: { props?: MediaProps }): string {
   return align === 'center' ? md : `<div align="${align}">\n\n${md}\n\n</div>`
 }
 
-const IMAGE_EXT_RE = /\.(png|jpe?g|gif|webp|svg|bmp|avif|heic|tiff?)$/i
-
 /** What kind of block a file is: by its MIME type, else by its extension (some
  * video containers report none); null for anything that is not media. */
 export function mediaKindFor(file: { type: string; name: string }): 'image' | 'video' | null {
   if (file.type.startsWith('image/')) return 'image'
   if (file.type.startsWith('video/')) return 'video'
   const name = file.name.split(/[?#]/)[0]
-  if (IMAGE_EXT_RE.test(name)) return 'image'
-  if (VIDEO_EXT_RE.test(name)) return 'video'
+  if (isImageFile(name)) return 'image'
+  if (isVideoFile(name)) return 'video'
   return null
 }
 

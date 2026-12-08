@@ -1,6 +1,6 @@
 import { contextBridge, ipcRenderer, webUtils } from 'electron'
 import { electronAPI } from '@electron-toolkit/preload'
-import type { ResearchDeckApi } from '@shared/types'
+import type { FileMenuAction, ResearchDeckApi } from '@shared/types'
 
 // Custom APIs for renderer
 const api: ResearchDeckApi = {
@@ -12,6 +12,13 @@ const api: ResearchDeckApi = {
     setPdfCitation: (payload) => ipcRenderer.invoke('app:setPdfCitation', payload),
     readClipboard: () => ipcRenderer.invoke('app:readClipboard'),
     showFileMenu: (payload) => ipcRenderer.invoke('app:showFileMenu', payload),
+    onFileAction: (callback) => {
+      const listener = (_event, payload: FileMenuAction): void => {
+        callback(payload)
+      }
+      ipcRenderer.on('app:fileAction', listener)
+      return () => ipcRenderer.removeListener('app:fileAction', listener)
+    },
     setCitationPasteTarget: (payload) => ipcRenderer.invoke('app:setCitationPasteTarget', payload),
     onPasteCitation: (callback) => {
       const listener = (_event, payload: { relPath: string; atCaret: boolean }): void =>
@@ -34,6 +41,9 @@ const api: ResearchDeckApi = {
     revealInFileManager: (payload) => ipcRenderer.invoke('vault:revealInFileManager', payload),
     saveSession: (payload) => ipcRenderer.invoke('vault:saveSession', payload),
     readTree: (payload) => ipcRenderer.invoke('vault:readTree', payload),
+    move: (payload) => ipcRenderer.invoke('vault:move', payload),
+    openPath: (payload) => ipcRenderer.invoke('vault:openPath', payload),
+    trash: (payload) => ipcRenderer.invoke('vault:trash', payload),
     readFile: (payload) => ipcRenderer.invoke('vault:readFile', payload),
     writeFile: (payload) => ipcRenderer.invoke('vault:writeFile', payload),
     importFile: (payload) => ipcRenderer.invoke('vault:importFile', payload),

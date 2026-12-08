@@ -121,6 +121,13 @@ export interface OpenVaultResult {
   tree: VaultTree
 }
 
+/** A choice from the file tree's context menu, with the row it was made on. */
+export interface FileMenuAction {
+  action: 'open' | 'openExternal' | 'reveal' | 'delete'
+  relPath: string
+  kind: 'file' | 'directory'
+}
+
 export interface ResearchDeckApi {
   app: {
     getSettings(): Promise<Result<AppSettings>>
@@ -133,9 +140,19 @@ export interface ResearchDeckApi {
     /** The system clipboard's text flavors. "Paste as citation" needs the HTML
      * flavor, where the citation payload travels (see shared/citation.ts). */
     readClipboard(): Promise<Result<{ html: string; text: string }>>
-    /** Pop the native context menu of a markdown file in the file tree at the
-     * pointer; its "Paste as citation" item comes back as `onPasteCitation`. */
-    showFileMenu(payload: { relPath: string }): Promise<Result<null>>
+    /** Pop the native context menu of a file or folder in the file tree at the
+     * pointer — Open (in a new tab), Open in default app, Show in Finder,
+     * Delete, and for a markdown file "Paste as citation"; the choices come
+     * back as `onFileAction` / `onPasteCitation`. */
+    showFileMenu(payload: {
+      relPath: string
+      kind: 'file' | 'directory'
+      selectionCount?: number
+    }): Promise<Result<null>>
+    /** A choice from the file tree's context menu, done in the renderer (it
+     * owns the tabs and the tree): `open` opens the file in a new tab (a
+     * folder expands in the tree), `openExternal` hands it to the default app. */
+    onFileAction(callback: (payload: FileMenuAction) => void): () => void
     /** The note editor currently open, so the native text context menu can
      * offer "Paste as citation" (inserted at the caret); `null` clears it. */
     setCitationPasteTarget(payload: { relPath: string } | null): Promise<Result<null>>
@@ -157,6 +174,13 @@ export interface ResearchDeckApi {
     revealInFileManager(payload: { id: string }): Promise<Result<null>>
     saveSession(payload: { id: string; session: VaultSession }): Promise<Result<null>>
     readTree(payload: { id: string }): Promise<Result<VaultTree>>
+    /** Moves (or renames) a file or folder to the full vault-relative path
+     * `to`, which must be free — a drag in the file tree. */
+    move(payload: { id: string; from: string; to: string }): Promise<Result<{ relPath: string }>>
+    /** Opens a vault file or folder in the system's default app. */
+    openPath(payload: { id: string; relPath: string }): Promise<Result<null>>
+    /** Moves a vault file or folder to the system Trash (recoverable). */
+    trash(payload: { id: string; relPath: string }): Promise<Result<null>>
     readFile(payload: { id: string; relPath: string }): Promise<Result<Uint8Array>>
     writeFile(payload: { id: string; relPath: string; data: Uint8Array }): Promise<Result<null>>
     /** Stores a file embedded in a note and returns its vault-relative path:

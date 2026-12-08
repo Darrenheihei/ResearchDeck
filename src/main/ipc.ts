@@ -1,11 +1,12 @@
 import { promises as fsp } from 'node:fs'
 import { homedir } from 'node:os'
-import { basename, extname, relative, resolve, sep } from 'node:path'
+import { basename, dirname, extname, relative, resolve, sep } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { dialog, ipcMain, shell, clipboard, ClipboardItem, BrowserWindow, Menu } from 'electron'
 import { ASSETS_DIR, ATTACHMENTS_DIR } from '@shared/types'
 import type { AppSettings, PdfCitationPayload, Result, VaultErrorCode } from '@shared/types'
 import { encodeCitationHtml, sanitizeCitationPayload } from '@shared/citation'
+import { fileMenuTemplate } from './menus/fileMenu'
 import { isTheme, readSettings, writeSettings } from './storage/appSettings'
 import { isValidRelPath } from './storage/sessionStore'
 import {
@@ -115,6 +116,25 @@ function attachmentFileName(name: string): string {
   const ext = extname(base).replace(/\.+$/, '')
   const stem = basename(base, ext).replace(/^\.+/, '').replace(/\.+$/, '').trim().slice(0, 100)
   return `${stem === '' ? 'file' : stem}${ext}`
+}
+
+/** A file of a registered vault, by `{ id, relPath }`: the vault's absolute
+ * root and the file's absolute path, both validated — the path must be a safe
+ * relative one that stays inside the vault. */
+async function resolveVaultPath(payload: unknown): Promise<{ root: string; absPath: string }> {
+  const record = asRecord(payload)
+  const id = asString(record, 'id')
+  const relPath = asString(record, 'relPath')
+  if (!isValidRelPath(relPath)) throw new VaultOpError('INVALID_INPUT', 'Invalid vault file path.')
+  const registry = await readRegistry()
+  const vault = registry.vaults.find((v) => v.id === id)
+  if (!vault) throw new VaultOpError('NOT_REGISTERED', 'Vault not found.')
+  const root = resolve(vault.path)
+  const absPath = resolve(root, relPath)
+  if (!absPath.startsWith(root + sep)) {
+    throw new VaultOpError('INVALID_INPUT', 'Path escapes the vault root.')
+  }
+  return { root, absPath }
 }
 
 /** Where a file embedded in a note is stored (vault-relative): the `assets`
@@ -312,6 +332,54 @@ export function registerIpcHandlers(): void {
     })
   )
 
+  // Move (or rename) a file or folder within a vault — a drag in the file
+  // tree. `to` is the full new path: it must be free, a folder can't move
+  // into itself, and both stay inside the vault. A rename that only changes
+  // the case (Notes.md → notes.md) lands on the same file on a case-insensitive
+  // disk, so that one is allowed.
+  ipcMain.handle('vault:move', (_event, payload) =>
+    wrap(async () => {
+      const record = asRecord(payload)
+      const id = asString(record, 'id')
+      const from = asString(record, 'from')
+      const to = asString(record, 'to')
+      if (!isValidRelPath(from) || !isValidRelPath(to)) {
+        throw new VaultOpError('INVALID_INPUT', 'Invalid vault path.')
+      }
+      const registry = await readRegistry()
+      const vault = registry.vaults.find((v) => v.id === id)
+      if (!vault) throw new VaultOpError('NOT_REGISTERED', 'Vault not found.')
+      const root = resolve(vault.path)
+      const fromAbs = resolve(root, from)
+      const toAbs = resolve(root, to)
+      for (const absPath of [fromAbs, toAbs]) {
+        if (!absPath.startsWith(root + sep)) {
+          throw new VaultOpError('INVALID_INPUT', 'Path escapes the vault root.')
+        }
+      }
+      if (from === to) return { relPath: to }
+      const fromStat = await fsp.stat(fromAbs).catch(() => null)
+      if (fromStat === null) {
+        throw new VaultOpError('NOT_FOUND', 'The file to move no longer exists.')
+      }
+      if (fromStat.isDirectory() && to.startsWith(`${from}/`)) {
+        throw new VaultOpError('INVALID_INPUT', "A folder can't be moved into itself.")
+      }
+      if (from.toLowerCase() !== to.toLowerCase()) {
+        const taken = await fsp
+          .access(toAbs)
+          .then(() => true)
+          .catch(() => false)
+        if (taken) {
+          throw new VaultOpError('ALREADY_EXISTS', `“${basename(to)}” already exists there.`)
+        }
+      }
+      await fsp.mkdir(dirname(toAbs), { recursive: true })
+      await fsp.rename(fromAbs, toAbs)
+      return { relPath: to }
+    })
+  )
+
   ipcMain.handle('app:setTheme', (_event, payload) =>
     wrap(async () => {
       const theme = asRecord(payload).theme
@@ -363,23 +431,53 @@ export function registerIpcHandlers(): void {
     })
   )
 
-  // The file tree's context menu on a markdown file, as a native menu at the
+  // The file tree's context menu on a file or folder, as a native menu at the
   // pointer (the renderer's contextmenu handler suppresses the default one).
-  // "Paste as citation" is done in the renderer — it owns the note editors and
-  // the reference logic — so the choice is sent back to it.
+  // Everything is done in the renderer — it owns the note editors, the tabs
+  // and the tree — so each choice is sent back to it.
   ipcMain.handle('app:showFileMenu', (event, payload) =>
     wrap(async () => {
-      const relPath = asString(asRecord(payload), 'relPath')
+      const record = asRecord(payload)
+      const relPath = asString(record, 'relPath')
+      const kind = record.kind === 'directory' ? 'directory' : 'file'
+      const selectionCount = typeof record.selectionCount === 'number' ? record.selectionCount : 1
       if (!isValidRelPath(relPath)) {
         throw new VaultOpError('INVALID_INPUT', 'Invalid vault file path.')
       }
       const window = BrowserWindow.fromWebContents(event.sender)
-      Menu.buildFromTemplate([
+      const template = fileMenuTemplate(
+        relPath,
+        kind,
+        process.platform,
         {
-          label: 'Paste as citation',
-          click: () => event.sender.send('app:pasteCitation', { relPath, atCaret: false })
-        }
-      ]).popup({ window: window ?? undefined })
+          onAction: (action) => event.sender.send('app:fileAction', { action, relPath, kind }),
+          onPasteCitation: () => event.sender.send('app:pasteCitation', { relPath, atCaret: false })
+        },
+        selectionCount
+      )
+      Menu.buildFromTemplate(template).popup({ window: window ?? undefined })
+      return null
+    })
+  )
+
+  // Open a vault file or folder in the system's default app.
+  ipcMain.handle('vault:openPath', (_event, payload) =>
+    wrap(async () => {
+      const { absPath } = await resolveVaultPath(payload)
+      const error = await shell.openPath(absPath)
+      if (error !== '') throw new VaultOpError('UNKNOWN', error)
+      return null
+    })
+  )
+
+  // Move a vault file or folder to the system Trash — recoverable, unlike rm.
+  ipcMain.handle('vault:trash', (_event, payload) =>
+    wrap(async () => {
+      const { absPath } = await resolveVaultPath(payload)
+      if ((await fsp.stat(absPath).catch(() => null)) === null) {
+        throw new VaultOpError('NOT_FOUND', 'The file no longer exists.')
+      }
+      await shell.trashItem(absPath)
       return null
     })
   )
