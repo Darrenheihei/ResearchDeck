@@ -1,9 +1,20 @@
 import { createContext, useCallback, useContext, useEffect, useRef, useState } from 'react'
 import type { ReactNode } from 'react'
-import type { SessionTab, Theme, VaultSession, VaultSummary, VaultTree } from '@shared/types'
+import type {
+  SessionTab,
+  Theme,
+  TreeChange,
+  VaultNode,
+  VaultSession,
+  VaultSummary,
+  VaultTree
+} from '@shared/types'
 import { vaultClient } from '@renderer/lib/vaultClient'
 import { baseName } from '../lib/ui'
 import { useToast } from './ToastContext'
+import { getMarkdownHost, type MarkdownHost } from '../components/workspace/markdown/host'
+import { isNoteDirty, lastSavedBody } from '../components/workspace/markdown/editorRegistry'
+import { parseFrontmatter } from '../components/workspace/markdown/frontmatter'
 
 export interface ActiveVault {
   vault: VaultSummary
@@ -71,10 +82,69 @@ function underPath(relPath: string, dir: string): boolean {
   return relPath === dir || relPath.startsWith(`${dir}/`)
 }
 
+/** Every path in the tree, in reading order. */
+function treePaths(tree: VaultTree): Set<string> {
+  const out = new Set<string>()
+  const walk = (node: VaultNode): void => {
+    for (const child of node.children ?? []) {
+      out.add(child.path)
+      walk(child)
+    }
+  }
+  walk(tree.root)
+  return out
+}
+
+/** The session with tabs whose files are gone closed — the active one yields
+ * to its neighbour, as a closed tab does — or the same object when nothing
+ * changed. Skipped on a truncated tree: a missing row may just be beyond the
+ * scan's cap. */
+function withoutVanishedTabs(
+  session: VaultSession,
+  present: Set<string>,
+  truncated: boolean
+): VaultSession {
+  if (truncated) return session
+  const tabs = session.tabs.filter((tab) => present.has(tab.relPath))
+  if (tabs.length === session.tabs.length) return session
+  let activeTabId = session.activeTabId
+  if (activeTabId !== null && !tabs.some((tab) => tab.id === activeTabId)) {
+    const index = session.tabs.findIndex((tab) => tab.id === activeTabId)
+    const neighbor = tabs[Math.min(index, tabs.length - 1)]
+    activeTabId = neighbor ? neighbor.id : null
+  }
+  return { ...session, tabs, activeTabId }
+}
+
+/** Reloads the open note when the change reported for its file is an outside
+ * one: the body on disk differs from what was last loaded or saved (the
+ * viewer records each). Our own write reads back the same and is skipped;
+ * pending edits are never replaced. */
+async function reloadNoteIfChangedOnDisk(vaultId: string, host: MarkdownHost): Promise<void> {
+  const saved = lastSavedBody(host.relPath)
+  // Nothing recorded: the viewer has not finished loading — leave it to.
+  if (saved === undefined || isNoteDirty(host.relPath)) return
+  const res = await window.api.vault.readFile({ id: vaultId, relPath: host.relPath })
+  if (!res.ok) return
+  const body = parseFrontmatter(new TextDecoder('utf-8').decode(res.data)).body
+  if (body.trim() === saved.trim()) return
+  // The read took a moment: the user may have switched notes or started
+  // typing since — only the same, idle note reloads.
+  const now = getMarkdownHost()
+  if (now === null || now.relPath !== host.relPath || isNoteDirty(host.relPath)) return
+  host.reloadBody()
+}
+
 export function VaultProvider({ children }: { children: ReactNode }): React.JSX.Element {
   const [ready, setReady] = useState(false)
   const [vaults, setVaults] = useState<VaultSummary[]>([])
   const [active, setActive] = useState<ActiveVault | null>(null)
+  // The active vault as seen by handlers running between renders (the tree
+  // sync below); kept current after each render.
+  const activeRef = useRef<ActiveVault | null>(null)
+  useEffect(() => {
+    activeRef.current = active
+  }, [active])
   const [theme, setThemeState] = useState<Theme>('light')
   // Failures (opening a vault, reading its tree, booting) are reported as
   // toasts — they show wherever the user is.
@@ -330,6 +400,34 @@ export function VaultProvider({ children }: { children: ReactNode }): React.JSX.
       toast.push('error', errorMessage(err))
     }
   }, [active, toast])
+
+  // The tree follows the disk: the main process watches the vault and sends
+  // each rescanned tree (fs/vaultWatcher.ts) — files added, removed, renamed
+  // or moved in Finder, by another editor or a sync client show up without a
+  // refresh. A tree that differs from the one shown replaces it, closing tabs
+  // whose files are gone; and the open note reloads when its own file is among
+  // the changes, unless it has unsaved edits or the change was our own save.
+  useEffect(
+    () =>
+      window.api.vault.onTreeChanged((change: TreeChange) => {
+        const current = activeRef.current
+        if (current === null || current.vault.id !== change.id) return
+        const present = treePaths(change.tree)
+        if (JSON.stringify(current.tree) !== JSON.stringify(change.tree)) {
+          setActive((prev) => {
+            if (prev === null || prev.vault.id !== change.id) return prev
+            const session = withoutVanishedTabs(prev.session, present, change.tree.truncated)
+            if (session !== prev.session) persistSession(change.id, session)
+            return { ...prev, session, tree: change.tree }
+          })
+        }
+        const host = getMarkdownHost()
+        if (host === null || host.vaultId !== change.id) return
+        if (!change.changed.includes(host.relPath) || !present.has(host.relPath)) return
+        void reloadNoteIfChangedOnDisk(change.id, host)
+      }),
+    [persistSession]
+  )
 
   const moveManyInto = useCallback(
     async (fromRelPaths: string[], dirRelPath: string): Promise<boolean> => {
