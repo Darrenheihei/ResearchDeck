@@ -341,25 +341,28 @@ function BodyEditor({
     searchTimerRef.current = null
   }, [])
 
-  // Finds the query and shows the matches. `keepIndex`: after an edit, the
-  // current match stays the current one (as far as there are matches);
-  // otherwise the search starts at the first match from where it was opened
-  // (the selected text's own occurrence) — for that one run only, so editing
-  // the query then starts from the top, as any find bar does.
+  // Finds the query and shows the matches. After an edit (`afterEdit`) the
+  // current match stays the current one (as far as there are matches) and the
+  // view stays exactly where the user put it: re-finding must repaint the
+  // highlights, never yank the scroll back to a match while they type. A
+  // search the user runs (typed, opened) starts at the first match from where
+  // it was opened — the selected text's own occurrence — for that one run
+  // only, so editing the query then starts from the top, as any find bar does;
+  // and it scrolls to the match.
   const runSearch = useCallback(
-    (query: string, keepIndex: boolean): void => {
+    (query: string, afterEdit: boolean): void => {
       const found = query === '' ? [] : findMatches(editor, query)
       let index = 0
       if (found.length > 0) {
         const at = found.findIndex((match) => match.pos >= searchFromRef.current)
-        index = keepIndex ? Math.min(searchIndexRef.current, found.length - 1) : at === -1 ? 0 : at
+        index = afterEdit ? Math.min(searchIndexRef.current, found.length - 1) : at === -1 ? 0 : at
       }
       searchFromRef.current = 0
       searchIndexRef.current = index
       setSearchMatches(found)
       setSearchIndex(index)
       paintSearchHighlights(editor, found, index)
-      if (found.length > 0) scrollMatchIntoView(editor, found[index])
+      if (found.length > 0 && !afterEdit) scrollMatchIntoView(editor, found[index])
     },
     [editor]
   )
@@ -435,7 +438,8 @@ function BodyEditor({
   useEffect(() => () => clearSearchHighlights(), [])
 
   // An edit moves the text under the highlights: find again (debounced),
-  // keeping the current match.
+  // keeping the current match and the view where it is — never a scroll to
+  // the match while the user types (see `runSearch`).
   const scheduleSearchRefresh = useCallback((): void => {
     if (!searchOpenRef.current) return
     cancelSearchRefresh()
